@@ -1,0 +1,419 @@
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from tokenizers import Tokenizer
+from torch.utils.data import DataLoader, Dataset
+
+from distill.config import ModelConfig, TrainConfig
+from distill.data.tokenizer_vi_en import encode_prompt
+from distill.model import OmniMTPModel
+
+
+def _load_records(paths: list[Path]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for p in paths:
+        if not p.exists():
+            raise FileNotFoundError(f"Shard manifest not found: {p}")
+        with p.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    rows.append(json.loads(line))
+    return rows
+
+
+class DistillTokenDataset(Dataset):
+    """
+    Loads pre-extracted Mimi RVQ shards and dynamically pairs (ref_audio, target_audio)
+    from the same speaker for Zero-shot Voice Cloning.
+    """
+
+    def __init__(
+        self,
+        records: list[dict[str, Any]],
+        tokenizer: Tokenizer,
+        max_ref_frames: int = 62,  # ~5.0s at 12.5 Hz
+        max_target_frames: int = 250,  # ~20s at 12.5 Hz
+        seed: int = 42,
+    ) -> None:
+        self.records = records
+        self.tokenizer = tokenizer
+        self.max_ref_frames = max_ref_frames
+        self.max_target_frames = max_target_frames
+        self.rng = random.Random(seed)
+
+        self.by_speaker: dict[str, list[int]] = {}
+        for idx, rec in enumerate(self.records):
+            spk = str(rec.get("speaker_id", "default"))
+            self.by_speaker.setdefault(spk, []).append(idx)
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def _load_codes(self, codes_path: str) -> torch.Tensor:
+        with np.load(codes_path) as data:
+            arr = data["codes"]  # [K, T]
+        # Transpose to [T, K]
+        return torch.from_numpy(arr.T.copy()).long()
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        rec = self.records[idx]
+        target_codes = self._load_codes(rec["codes_path"])[: self.max_target_frames]
+
+        spk = str(rec.get("speaker_id", "default"))
+        candidates = [c for c in self.by_speaker.get(spk, []) if c != idx]
+        if candidates:
+            ref_rec = self.records[self.rng.choice(candidates)]
+            ref_codes = self._load_codes(ref_rec["codes_path"])[: self.max_ref_frames]
+        else:
+            # Fallback: slice leading frames (up to 3s) as prompt when speaker has 1 utterance
+            split_frames = min(37, max(4, target_codes.shape[0] // 3))
+            ref_codes = target_codes[:split_frames]
+
+        text_ids = encode_prompt(
+            self.tokenizer,
+            text=rec["text"],
+            lang=rec.get("lang", "vi"),
+            style=rec.get("style", "neutral"),
+        )
+        text_tensor = torch.tensor(text_ids, dtype=torch.long)
+
+        return {
+            "text_ids": text_tensor,
+            "ref_codes": ref_codes,
+            "target_codes": target_codes,
+        }
+
+
+def build_mixed_records(
+    data_manifest: list[Path] | None,
+    real_manifest: Path | None,
+    synthetic_manifest: Path | None,
+    real_ratio: float = 0.6,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    if real_manifest and synthetic_manifest:
+        real_rows = _load_records([real_manifest])
+        syn_rows = _load_records([synthetic_manifest])
+        if not real_rows or not syn_rows:
+            return real_rows + syn_rows
+        # Oversample smaller split cleanly to match target real:synthetic ratio
+        total = max(len(real_rows), len(syn_rows))
+        n_real = max(1, int(total * real_ratio))
+        n_syn = max(1, total - n_real)
+        rng = random.Random(seed)
+        mixed = [real_rows[i % len(real_rows)] for i in range(n_real)] + [
+            syn_rows[i % len(syn_rows)] for i in range(n_syn)
+        ]
+        rng.shuffle(mixed)
+        return mixed
+
+    if not data_manifest:
+        raise ValueError("Provide --data-manifest or both --real-manifest and --synthetic-manifest.")
+    return _load_records(data_manifest)
+
+
+def collate_distill_batch(batch: list[dict[str, torch.Tensor]], pad_audio_id: int) -> dict[str, torch.Tensor]:
+    bsz = len(batch)
+    num_cb = batch[0]["target_codes"].shape[1]
+    max_text = max(b["text_ids"].shape[0] for b in batch)
+    max_ref = max(b["ref_codes"].shape[0] for b in batch)
+    max_tgt = max(b["target_codes"].shape[0] for b in batch)
+
+    text_ids = torch.zeros((bsz, max_text), dtype=torch.long)
+    ref_codes = torch.full((bsz, max_ref, num_cb), pad_audio_id, dtype=torch.long)
+    target_codes = torch.full((bsz, max_tgt, num_cb), pad_audio_id, dtype=torch.long)
+    text_lens = torch.zeros(bsz, dtype=torch.long)
+    ref_lens = torch.zeros(bsz, dtype=torch.long)
+    target_lens = torch.zeros(bsz, dtype=torch.long)
+
+    for i, b in enumerate(batch):
+        tx_l = b["text_ids"].shape[0]
+        r_l = b["ref_codes"].shape[0]
+        tg_l = b["target_codes"].shape[0]
+        text_ids[i, :tx_l] = b["text_ids"]
+        ref_codes[i, :r_l, :] = b["ref_codes"]
+        target_codes[i, :tg_l, :] = b["target_codes"]
+        text_lens[i] = tx_l
+        ref_lens[i] = r_l
+        target_lens[i] = tg_l
+
+    return {
+        "text_ids": text_ids,
+        "ref_codes": ref_codes,
+        "target_codes": target_codes,
+        "text_lens": text_lens,
+        "ref_lens": ref_lens,
+        "target_lens": target_lens,
+    }
+
+
+def _cosine_lr(step: int, total_steps: int, warmup_steps: int, max_lr: float, min_lr: float) -> float:
+    if step < warmup_steps:
+        return max_lr * float(step + 1) / float(max(1, warmup_steps))
+    progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+    progress = min(1.0, max(0.0, progress))
+    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def _save_checkpoint(
+    output_dir: Path,
+    step: int,
+    model: OmniMTPModel,
+    optimizer: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler,
+    model_cfg: ModelConfig,
+    train_cfg: TrainConfig,
+    keep_last_k: int = 3,
+) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "step": step,
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict(),
+        "model_cfg": model_cfg.to_dict(),
+        "train_cfg": train_cfg.to_dict(),
+        "torch_rng": torch.get_rng_state(),
+        "py_rng": random.getstate(),
+        "np_rng": np.random.get_state(),
+    }
+    ckpt_step = output_dir / f"checkpoint_step_{step:07d}.pt"
+    ckpt_latest = output_dir / "checkpoint_latest.pt"
+    torch.save(payload, ckpt_step)
+    torch.save(payload, ckpt_latest)
+
+    existing = sorted(output_dir.glob("checkpoint_step_*.pt"))
+    if len(existing) > keep_last_k:
+        for old in existing[: len(existing) - keep_last_k]:
+            old.unlink(missing_ok=True)
+
+    return ckpt_latest
+
+
+def train_sft(
+    model_cfg: ModelConfig,
+    train_cfg: TrainConfig,
+    records: list[dict[str, Any]],
+    tokenizer: Tokenizer,
+    output_dir: Path,
+    device_arg: str = "auto",
+    resume: str | None = "auto",
+) -> Path:
+    torch.manual_seed(train_cfg.seed)
+    random.seed(train_cfg.seed)
+    np.random.seed(train_cfg.seed)
+
+    if device_arg == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(device_arg)
+
+    use_amp = device.type == "cuda" and train_cfg.precision == "fp16"
+
+    model = OmniMTPModel(model_cfg).to(device)
+    model.set_gradient_checkpointing(train_cfg.gradient_checkpointing and device.type == "cuda")
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=train_cfg.lr,
+        weight_decay=train_cfg.weight_decay,
+        betas=(0.9, 0.95),
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+    start_step = 0
+    resume_path: Path | None = None
+    if resume == "auto":
+        candidate = output_dir / "checkpoint_latest.pt"
+        if candidate.exists():
+            resume_path = candidate
+    elif resume:
+        resume_path = Path(resume)
+
+    if resume_path is not None and resume_path.exists():
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        scaler.load_state_dict(ckpt["scaler"])
+        start_step = int(ckpt["step"])
+        if "torch_rng" in ckpt:
+            torch.set_rng_state(ckpt["torch_rng"].cpu())
+        if "py_rng" in ckpt:
+            random.setstate(ckpt["py_rng"])
+        if "np_rng" in ckpt:
+            np.random.set_state(ckpt["np_rng"])
+        print(f"Resumed SFT from {resume_path} at step {start_step}")
+
+    dataset = DistillTokenDataset(records=records, tokenizer=tokenizer, seed=train_cfg.seed)
+    loader = DataLoader(
+        dataset,
+        batch_size=train_cfg.batch_size,
+        shuffle=True,
+        drop_last=False,
+        collate_fn=lambda b: collate_distill_batch(b, pad_audio_id=model_cfg.audio_pad_id),
+    )
+
+    model.train()
+    step = start_step
+    micro_step = 0
+    accum_loss = 0.0
+    accum_cb0 = 0.0
+    accum_mtp = 0.0
+    start_wall = time.monotonic()
+
+    optimizer.zero_grad(set_to_none=True)
+    while step < train_cfg.max_steps:
+        for batch in loader:
+            if step >= train_cfg.max_steps:
+                break
+
+            if train_cfg.max_minutes is not None:
+                elapsed_min = (time.monotonic() - start_wall) / 60.0
+                if elapsed_min >= train_cfg.max_minutes:
+                    saved = _save_checkpoint(
+                        output_dir, step, model, optimizer, scaler, model_cfg, train_cfg, train_cfg.keep_last_k
+                    )
+                    print(f"Reached --max-minutes ({train_cfg.max_minutes}m). Saved cleanly -> {saved}")
+                    return saved
+
+            text_ids = batch["text_ids"].to(device)
+            ref_codes = batch["ref_codes"].to(device)
+            target_codes = batch["target_codes"].to(device)
+            text_lens = batch["text_lens"].to(device)
+            ref_lens = batch["ref_lens"].to(device)
+            target_lens = batch["target_lens"].to(device)
+
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                losses = model.compute_loss(
+                    text_ids=text_ids,
+                    ref_audio_codes=ref_codes,
+                    target_audio_codes=target_codes,
+                    text_lens=text_lens,
+                    ref_lens=ref_lens,
+                    target_lens=target_lens,
+                    cb0_weight=train_cfg.cb0_loss_weight,
+                    mtp_weight=train_cfg.mtp_loss_weight,
+                )
+                scaled_loss = losses["loss"] / float(train_cfg.grad_accum_steps)
+
+            scaler.scale(scaled_loss).backward()
+            accum_loss += float(losses["loss"].item())
+            accum_cb0 += float(losses["loss_cb0"].item())
+            accum_mtp += float(losses["loss_mtp"].item())
+            micro_step += 1
+
+            if micro_step % train_cfg.grad_accum_steps == 0:
+                lr_now = _cosine_lr(
+                    step=step,
+                    total_steps=train_cfg.max_steps,
+                    warmup_steps=train_cfg.warmup_steps,
+                    max_lr=train_cfg.lr,
+                    min_lr=train_cfg.min_lr,
+                )
+                for pg in optimizer.param_groups:
+                    pg["lr"] = lr_now
+
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.max_grad_norm)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+
+                step += 1
+                if step % train_cfg.log_every_steps == 0 or step == 1 or step == train_cfg.max_steps:
+                    denom = float(train_cfg.grad_accum_steps)
+                    print(
+                        f"[SFT] step={step}/{train_cfg.max_steps} "
+                        f"loss={accum_loss / denom:.4f} "
+                        f"cb0={accum_cb0 / denom:.4f} "
+                        f"mtp={accum_mtp / denom:.4f} "
+                        f"lr={lr_now:.2e}"
+                    )
+                accum_loss = 0.0
+                accum_cb0 = 0.0
+                accum_mtp = 0.0
+
+                if step % train_cfg.save_every_steps == 0:
+                    _save_checkpoint(
+                        output_dir, step, model, optimizer, scaler, model_cfg, train_cfg, train_cfg.keep_last_k
+                    )
+
+    final_ckpt = _save_checkpoint(
+        output_dir, step, model, optimizer, scaler, model_cfg, train_cfg, train_cfg.keep_last_k
+    )
+    print(f"SFT training finished at step {step}. Latest checkpoint -> {final_ckpt}")
+    return final_ckpt
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Stage 2 SFT Distillation for Omni-MTP-VIEN-55M (T4/CPU).")
+    parser.add_argument("--preset", type=str, default="omni_mtp_55m", choices=["omni_mtp_55m", "tiny_smoke"])
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
+    parser.add_argument("--precision", type=str, default="fp16", choices=["fp16", "fp32"])
+    parser.add_argument("--data-manifest", nargs="*", type=Path, default=None)
+    parser.add_argument("--real-manifest", type=Path, default=None)
+    parser.add_argument("--synthetic-manifest", type=Path, default=None)
+    parser.add_argument("--real-ratio", type=float, default=0.6)
+    parser.add_argument("--tokenizer", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, default=Path("runs/omni_mtp_sft"))
+
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--grad-accum", type=int, default=16)
+    parser.add_argument("--max-steps", type=int, default=20000)
+    parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--warmup-steps", type=int, default=500)
+    parser.add_argument("--max-minutes", type=float, default=None)
+    parser.add_argument("--no-grad-ckpt", action="store_true")
+    parser.add_argument("--resume", type=str, default="auto")
+    args = parser.parse_args()
+
+    tokenizer = Tokenizer.from_file(str(args.tokenizer))
+    model_cfg = ModelConfig.from_preset(args.preset)
+    model_cfg.vocab_size = tokenizer.get_vocab_size()
+
+    train_cfg = TrainConfig(
+        precision=args.precision,
+        batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum,
+        gradient_checkpointing=not args.no_grad_ckpt,
+        lr=args.lr,
+        warmup_steps=args.warmup_steps,
+        max_steps=args.max_steps,
+        save_every_steps=args.save_every,
+        log_every_steps=args.log_every,
+        max_minutes=args.max_minutes,
+    )
+
+    records = build_mixed_records(
+        data_manifest=args.data_manifest,
+        real_manifest=args.real_manifest,
+        synthetic_manifest=args.synthetic_manifest,
+        real_ratio=args.real_ratio,
+        seed=train_cfg.seed,
+    )
+
+    train_sft(
+        model_cfg=model_cfg,
+        train_cfg=train_cfg,
+        records=records,
+        tokenizer=tokenizer,
+        output_dir=args.output_dir,
+        device_arg=args.device,
+        resume=args.resume,
+    )
+
+
+if __name__ == "__main__":
+    main()

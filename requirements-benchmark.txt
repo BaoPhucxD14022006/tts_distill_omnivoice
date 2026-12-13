@@ -1,0 +1,15 @@
+# Core runtime (dry-run benchmark uses Python stdlib only)
+numpy>=1.26.0
+psutil>=5.9.0
+
+# Optional: CPU inference backends for baseline adapters
+onnxruntime>=1.18.0
+soundfile>=0.12.1
+
+# Optional: Automatic evaluation metrics (ASR CER, DNSMOS, Speaker Similarity)
+faster-whisper>=1.0.3
+speechmos>=0.0.4
+torch>=2.2.0
+torchaudio>=2.2.0
+# speechbrain>=1.0.0   # Optional for ECAPA-TDNN SIM
+# transformers>=4.44.0 # Optional for WavLM-SV SIM
