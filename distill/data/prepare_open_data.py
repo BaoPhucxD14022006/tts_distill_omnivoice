@@ -180,7 +180,7 @@ def _stream_hf_dataset(
             continue
 
         spk_raw = _pick_field(sample, speaker_field, _FALLBACK_SPEAKER_FIELDS)
-        spk_str = str(spk_raw) if spk_raw is not None else f"spk_{idx % 500}"
+        spk_str = str(spk_raw) if spk_raw is not None else f"utt_{idx}"
         spk_id = f"{lang}_{ds_tag}_{spk_str}"
         utt_id = f"{lang}_{ds_tag}_{idx:07d}"
         wav_path = out_audio_dir / f"{utt_id}.wav"
@@ -275,7 +275,7 @@ def main() -> None:
         description="Stream and normalize open VI + EN TTS datasets for T4 distillation."
     )
     parser.add_argument("--out-dir", type=Path, default=Path("data"), help="Output root directory.")
-    parser.add_argument("--vi-dataset", type=str, default="capleaf/viVoice", help="HF Vietnamese TTS dataset.")
+    parser.add_argument("--vi-dataset", type=str, default="JayLL13/vivoice-relabeled", help="HF Vietnamese TTS dataset.")
     parser.add_argument("--vi-config", type=str, default=None)
     parser.add_argument("--vi-split", type=str, default="train")
     parser.add_argument("--vi-text-field", type=str, default="text")
