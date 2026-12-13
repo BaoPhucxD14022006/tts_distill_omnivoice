@@ -23,12 +23,27 @@ def _load_records(paths: list[Path]) -> list[dict[str, Any]]:
     for p in paths:
         if not p.exists():
             raise FileNotFoundError(f"Shard manifest not found: {p}")
+        manifest_dir = str(p.parent)
         with p.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line:
-                    rows.append(json.loads(line))
+                    row = json.loads(line)
+                    row["_manifest_dir"] = manifest_dir
+                    rows.append(row)
     return rows
+
+
+def _resolve_codes_path(rec: dict[str, Any]) -> Path:
+    raw = Path(rec["codes_path"])
+    if raw.exists():
+        return raw
+    manifest_dir = rec.get("_manifest_dir")
+    if manifest_dir:
+        candidate = Path(manifest_dir) / raw
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"Could not locate codes shard '{raw}' (manifest_dir={manifest_dir}).")
 
 
 class DistillTokenDataset(Dataset):
@@ -59,21 +74,22 @@ class DistillTokenDataset(Dataset):
     def __len__(self) -> int:
         return len(self.records)
 
-    def _load_codes(self, codes_path: str) -> torch.Tensor:
-        with np.load(codes_path) as data:
+    def _load_codes(self, rec: dict[str, Any]) -> torch.Tensor:
+        resolved = _resolve_codes_path(rec)
+        with np.load(resolved) as data:
             arr = data["codes"]  # [K, T]
         # Transpose to [T, K]
         return torch.from_numpy(arr.T.copy()).long()
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         rec = self.records[idx]
-        target_codes = self._load_codes(rec["codes_path"])[: self.max_target_frames]
+        target_codes = self._load_codes(rec)[: self.max_target_frames]
 
         spk = str(rec.get("speaker_id", "default"))
         candidates = [c for c in self.by_speaker.get(spk, []) if c != idx]
         if candidates:
             ref_rec = self.records[self.rng.choice(candidates)]
-            ref_codes = self._load_codes(ref_rec["codes_path"])[: self.max_ref_frames]
+            ref_codes = self._load_codes(ref_rec)[: self.max_ref_frames]
         else:
             # Fallback: slice leading frames (up to 3s) as prompt when speaker has 1 utterance
             split_frames = min(37, max(4, target_codes.shape[0] // 3))

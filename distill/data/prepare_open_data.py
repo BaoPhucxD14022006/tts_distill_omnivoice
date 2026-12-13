@@ -3,9 +3,30 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
+import unicodedata
 import wave
 from pathlib import Path
 from typing import Any
+
+_SPACE_RE = re.compile(r"\s+")
+_FALLBACK_TEXT_FIELDS = ("text", "text_normalized", "sentence", "transcript", "transcription")
+_FALLBACK_SPEAKER_FIELDS = ("speaker_id", "speaker", "channel", "client_id", "voice", "reader_id")
+
+
+def clean_tts_text(text: str) -> str:
+    """Normalize Unicode NFC and collapse whitespace while strictly preserving punctuation and case."""
+    text = unicodedata.normalize("NFC", str(text))
+    return _SPACE_RE.sub(" ", text).strip()
+
+
+def _pick_field(sample: dict[str, Any], preferred: str, fallbacks: tuple[str, ...]) -> Any:
+    if preferred in sample and sample[preferred] is not None:
+        return sample[preferred]
+    for key in fallbacks:
+        if key in sample and sample[key] is not None:
+            return sample[key]
+    return None
 
 
 def _write_wav_float(path: Path, samples: list[float], sample_rate: int = 24000) -> None:
@@ -33,7 +54,7 @@ def _create_dummy_dataset(out_dir: Path, sample_rate: int = 24000) -> Path:
             "id": "real_vi_01",
             "lang": "vi",
             "speaker_id": "real_spk_vi_01",
-            "text": "Xin chào quý khách, cảm ơn anh đã liên hệ tổng đài hỗ trợ khách hàng.",
+            "text": clean_tts_text("Xin chào quý khách, cảm ơn anh đã liên hệ tổng đài hỗ trợ khách hàng!"),
             "duration_s": 2.4,
             "source": "dummy_real",
         },
@@ -41,7 +62,7 @@ def _create_dummy_dataset(out_dir: Path, sample_rate: int = 24000) -> Path:
             "id": "real_vi_02",
             "lang": "vi",
             "speaker_id": "real_spk_vi_01",
-            "text": "Đơn hàng của anh đang được giao bởi đối tác vận chuyển và sẽ tới trong hôm nay.",
+            "text": clean_tts_text("Đơn hàng của anh đang được giao bởi đối tác vận chuyển và sẽ tới trong hôm nay."),
             "duration_s": 2.6,
             "source": "dummy_real",
         },
@@ -49,7 +70,7 @@ def _create_dummy_dataset(out_dir: Path, sample_rate: int = 24000) -> Path:
             "id": "real_en_01",
             "lang": "en",
             "speaker_id": "real_spk_en_01",
-            "text": "Welcome to our automated assistant. How can I help you with your order today?",
+            "text": clean_tts_text("Welcome to our automated assistant. How can I help you with your order today?"),
             "duration_s": 2.5,
             "source": "dummy_real",
         },
@@ -57,7 +78,7 @@ def _create_dummy_dataset(out_dir: Path, sample_rate: int = 24000) -> Path:
             "id": "real_en_02",
             "lang": "en",
             "speaker_id": "real_spk_en_01",
-            "text": "Your payment has been confirmed and your tracking code is ready in the app.",
+            "text": clean_tts_text("Your payment has been confirmed and your tracking code is ready in the app."),
             "duration_s": 2.4,
             "source": "dummy_real",
         },
@@ -92,6 +113,28 @@ def _resample_linear(audio: Any, orig_sr: int, target_sr: int) -> Any:
     return np.interp(x_new, x_old, arr).astype(np.float32)
 
 
+def _passes_audio_quality(
+    arr: Any,
+    sample_rate: int,
+    min_dur_s: float,
+    max_dur_s: float,
+    min_rms: float = 0.005,
+    max_clip_ratio: float = 0.05,
+) -> tuple[bool, float]:
+    import numpy as np
+
+    dur_s = len(arr) / float(sample_rate)
+    if dur_s < min_dur_s or dur_s > max_dur_s or len(arr) == 0:
+        return False, dur_s
+    rms = float(np.sqrt(np.mean(np.square(arr))))
+    if rms < min_rms:
+        return False, dur_s
+    clip_ratio = float(np.mean(np.abs(arr) >= 0.99))
+    if clip_ratio > max_clip_ratio:
+        return False, dur_s
+    return True, dur_s
+
+
 def _stream_hf_dataset(
     dataset_name: str,
     config_name: str | None,
@@ -115,25 +158,31 @@ def _stream_hf_dataset(
     collected_s = 0.0
     max_s = max_hours * 3600.0
     count = 0
+    rejected = 0
+    ds_tag = dataset_name.split("/")[-1]
 
     for idx, sample in enumerate(ds):
         if collected_s >= max_s:
             break
         audio_info = sample.get("audio")
-        text = str(sample.get(text_field, "")).strip()
-        if not audio_info or not text:
+        raw_text = _pick_field(sample, text_field, _FALLBACK_TEXT_FIELDS)
+        text = clean_tts_text(raw_text) if raw_text else ""
+        if not audio_info or len(text) < 4:
+            rejected += 1
             continue
 
         arr = audio_info["array"]
         sr = int(audio_info.get("sampling_rate", target_sr))
         arr = _resample_linear(arr, sr, target_sr)
-        dur_s = len(arr) / float(target_sr)
-        if dur_s < min_dur_s or dur_s > max_dur_s:
+        ok, dur_s = _passes_audio_quality(arr, target_sr, min_dur_s=min_dur_s, max_dur_s=max_dur_s)
+        if not ok:
+            rejected += 1
             continue
 
-        spk_raw = str(sample.get(speaker_field, f"{lang}_spk_{idx % 500}"))
-        spk_id = f"{lang}_{spk_raw}"
-        utt_id = f"{lang}_{dataset_name.split('/')[-1]}_{idx:07d}"
+        spk_raw = _pick_field(sample, speaker_field, _FALLBACK_SPEAKER_FIELDS)
+        spk_str = str(spk_raw) if spk_raw is not None else f"spk_{idx % 500}"
+        spk_id = f"{lang}_{ds_tag}_{spk_str}"
+        utt_id = f"{lang}_{ds_tag}_{idx:07d}"
         wav_path = out_audio_dir / f"{utt_id}.wav"
         wav_path.parent.mkdir(parents=True, exist_ok=True)
         sf.write(str(wav_path), arr, target_sr, subtype="PCM_16")
@@ -151,9 +200,74 @@ def _stream_hf_dataset(
         manifest_file.write(json.dumps(row, ensure_ascii=False) + "\n")
         collected_s += dur_s
         count += 1
+        if count % 500 == 0:
+            print(f"[{dataset_name}] collected={count} ({collected_s / 3600.0:.2f}h), filtered={rejected}")
 
-    print(f"[{dataset_name}] Collected {count} clips ({collected_s / 3600.0:.2f} hours)")
+    print(f"[{dataset_name}] Collected {count} clips ({collected_s / 3600.0:.2f} hours, filtered={rejected})")
     return collected_s
+
+
+def extract_vivos_refs(
+    num_refs: int,
+    refs_dir: Path,
+    target_sr: int = 24000,
+    split: str = "test",
+) -> Path:
+    """Extract clean distinct-speaker reference WAVs from AILAB-VNUHCM/vivos for Zero-shot VC eval."""
+    import soundfile as sf
+    from datasets import Audio, load_dataset
+
+    refs_dir.mkdir(parents=True, exist_ok=True)
+    manifest_out = refs_dir / "vivos_eval_refs.jsonl"
+
+    ds = load_dataset("AILAB-VNUHCM/vivos", split=split, streaming=True)
+    ds = ds.cast_column("audio", Audio(sampling_rate=target_sr))
+
+    seen_speakers: set[str] = set()
+    saved = 0
+    with manifest_out.open("w", encoding="utf-8") as mf:
+        for idx, sample in enumerate(ds):
+            if saved >= num_refs:
+                break
+            spk_raw = _pick_field(sample, "speaker_id", _FALLBACK_SPEAKER_FIELDS)
+            spk_id = str(spk_raw) if spk_raw is not None else f"vivos_spk_{idx}"
+            if spk_id in seen_speakers:
+                continue
+
+            audio_info = sample.get("audio")
+            raw_text = _pick_field(sample, "sentence", _FALLBACK_TEXT_FIELDS)
+            text = clean_tts_text(raw_text) if raw_text else ""
+            if not audio_info or not text:
+                continue
+
+            arr = _resample_linear(audio_info["array"], int(audio_info.get("sampling_rate", target_sr)), target_sr)
+            ok, dur_s = _passes_audio_quality(
+                arr, target_sr, min_dur_s=2.8, max_dur_s=7.0, min_rms=0.008, max_clip_ratio=0.02
+            )
+            if not ok:
+                continue
+
+            seen_speakers.add(spk_id)
+            saved += 1
+            wav_path = refs_dir / f"vivos_ref_{saved:02d}_{spk_id}.wav"
+            sf.write(str(wav_path), arr, target_sr, subtype="PCM_16")
+            mf.write(
+                json.dumps(
+                    {
+                        "id": f"vivos_ref_{saved:02d}",
+                        "speaker_id": f"vivos_{spk_id}",
+                        "text": text,
+                        "ref_audio": str(wav_path.as_posix()),
+                        "duration_s": round(dur_s, 3),
+                        "sample_rate": target_sr,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+
+    print(f"[VIVOS Eval Refs] Extracted {saved} unseen speaker references -> {manifest_out}")
+    return manifest_out
 
 
 def main() -> None:
@@ -166,14 +280,23 @@ def main() -> None:
     parser.add_argument("--vi-split", type=str, default="train")
     parser.add_argument("--vi-text-field", type=str, default="text")
     parser.add_argument("--vi-speaker-field", type=str, default="channel")
-    parser.add_argument("--max-hours-vi", type=float, default=30.0)
+    parser.add_argument("--max-hours-vi", type=float, default=25.0)
+
+    parser.add_argument("--phoaudiobook-hours", type=float, default=0.0, help="Optional hours from thivux/phoaudiobook.")
+    parser.add_argument("--phoaudiobook-dataset", type=str, default="thivux/phoaudiobook")
+    parser.add_argument("--phoaudiobook-split", type=str, default="train")
+    parser.add_argument("--phoaudiobook-text-field", type=str, default="text")
+    parser.add_argument("--phoaudiobook-speaker-field", type=str, default="speaker")
 
     parser.add_argument("--en-dataset", type=str, default="mythicinfinity/libritts_r", help="HF English TTS dataset.")
     parser.add_argument("--en-config", type=str, default="clean")
     parser.add_argument("--en-split", type=str, default="train.clean.100")
     parser.add_argument("--en-text-field", type=str, default="text_normalized")
     parser.add_argument("--en-speaker-field", type=str, default="speaker_id")
-    parser.add_argument("--max-hours-en", type=float, default=30.0)
+    parser.add_argument("--max-hours-en", type=float, default=25.0)
+
+    parser.add_argument("--extract-vivos-refs", type=int, default=0, help="Extract N distinct VIVOS test speakers for eval.")
+    parser.add_argument("--vivos-refs-dir", type=Path, default=Path("benchmark/dataset/refs"))
 
     parser.add_argument("--sample-rate", type=int, default=24000)
     parser.add_argument("--create-dummy", action="store_true", help="Create tiny dummy dataset for offline testing.")
@@ -181,6 +304,16 @@ def main() -> None:
 
     if args.create_dummy:
         _create_dummy_dataset(args.out_dir, sample_rate=args.sample_rate)
+        return
+
+    if args.extract_vivos_refs > 0:
+        extract_vivos_refs(
+            num_refs=args.extract_vivos_refs,
+            refs_dir=args.vivos_refs_dir,
+            target_sr=args.sample_rate,
+        )
+
+    if args.max_hours_vi <= 0 and args.phoaudiobook_hours <= 0 and args.max_hours_en <= 0:
         return
 
     manifest_path = args.out_dir / "manifests" / "real_vi_en.jsonl"
@@ -198,6 +331,19 @@ def main() -> None:
                 speaker_field=args.vi_speaker_field,
                 max_hours=args.max_hours_vi,
                 out_audio_dir=audio_dir / "vi",
+                manifest_file=mf,
+                target_sr=args.sample_rate,
+            )
+        if args.phoaudiobook_hours > 0:
+            _stream_hf_dataset(
+                dataset_name=args.phoaudiobook_dataset,
+                config_name=None,
+                split=args.phoaudiobook_split,
+                lang="vi",
+                text_field=args.phoaudiobook_text_field,
+                speaker_field=args.phoaudiobook_speaker_field,
+                max_hours=args.phoaudiobook_hours,
+                out_audio_dir=audio_dir / "phoaudiobook",
                 manifest_file=mf,
                 target_sr=args.sample_rate,
             )

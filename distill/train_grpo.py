@@ -21,12 +21,27 @@ from distill.model import OmniMTPModel
 def _load_manifest(paths: list[Path]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for p in paths:
+        manifest_dir = str(p.parent)
         with p.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line:
-                    rows.append(json.loads(line))
+                    row = json.loads(line)
+                    row["_manifest_dir"] = manifest_dir
+                    rows.append(row)
     return rows
+
+
+def _resolve_codes_path(rec: dict[str, Any]) -> Path:
+    raw = Path(rec["codes_path"])
+    if raw.exists():
+        return raw
+    manifest_dir = rec.get("_manifest_dir")
+    if manifest_dir:
+        candidate = Path(manifest_dir) / raw
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"Could not locate codes shard '{raw}' (manifest_dir={manifest_dir}).")
 
 
 def _sequence_cb0_logprobs(
@@ -162,7 +177,7 @@ def train_grpo(
     output_dir.mkdir(parents=True, exist_ok=True)
     for step in range(1, max_steps + 1):
         rec = records[(step - 1) % len(records)]
-        with np.load(rec["codes_path"]) as data:
+        with np.load(_resolve_codes_path(rec)) as data:
             ref_codes = torch.from_numpy(data["codes"].T[:25].copy()).long().to(device)
 
         text_ids_list = encode_prompt(

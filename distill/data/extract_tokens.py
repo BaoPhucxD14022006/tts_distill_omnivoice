@@ -130,7 +130,7 @@ def extract_tokens(
                     "style": row.get("style", "neutral"),
                     "speaker_id": row.get("speaker_id", "default"),
                     "text": row["text"],
-                    "codes_path": str(npz_path.as_posix()),
+                    "codes_path": f"shards/{utt_id}.npz",
                     "num_frames": int(codes.shape[1]),
                     "source": row.get("source", "dry_run"),
                 }
@@ -157,7 +157,7 @@ def extract_tokens(
                         "style": row.get("style", "neutral"),
                         "speaker_id": row.get("speaker_id", "default"),
                         "text": row["text"],
-                        "codes_path": str(npz_path.as_posix()),
+                        "codes_path": f"shards/{utt_id}.npz",
                         "num_frames": int(codes.shape[1]),
                         "source": row.get("source", "real"),
                     }
