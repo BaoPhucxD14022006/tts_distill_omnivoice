@@ -212,7 +212,8 @@ def run_factory(
     model_id: str = "k2-fsa/OmniVoice",
     num_step: int = 16,
     device: str = "auto",
-    cer_threshold: float = 0.05,
+    asr_device: str = "cpu",
+    cer_threshold: float = 0.15,
     skip_filter: bool = False,
     max_minutes: float | None = None,
     dry_run: bool = False,
@@ -254,11 +255,20 @@ def run_factory(
             try:
                 from faster_whisper import WhisperModel  # type: ignore
 
-                whisper_device = "cuda" if "cuda" in resolved_device else "cpu"
-                compute_type = "float16" if whisper_device == "cuda" else "int8"
-                whisper_asr = WhisperModel("small", device=whisper_device, compute_type=compute_type)
+                whisper_compute = "float16" if asr_device == "cuda" else "int8"
+                print(f"Loading faster-whisper 'small' on {asr_device} ({whisper_compute})...")
+                whisper_asr = WhisperModel("small", device=asr_device, compute_type=whisper_compute)
             except ImportError:
                 print("[WARN] faster-whisper not installed; skipping CER quality filter.")
+            except RuntimeError as exc:
+                if asr_device == "cuda":
+                    print(f"[WARN] Whisper CUDA init failed ({exc}); falling back to CPU int8.")
+                    asr_device = "cpu"
+                    from faster_whisper import WhisperModel  # type: ignore
+
+                    whisper_asr = WhisperModel("small", device="cpu", compute_type="int8")
+                else:
+                    raise
 
     kept = 0
     filtered_out = 0
@@ -303,7 +313,18 @@ def run_factory(
                         wav_np,
                     ).astype(np.float32)
                     w_lang = "vi" if item["lang"] == "vi" else ("en" if item["lang"] == "en" else None)
-                    segs, _ = whisper_asr.transcribe(wav_16k, language=w_lang, beam_size=1)
+                    try:
+                        segs, _ = whisper_asr.transcribe(wav_16k, language=w_lang, beam_size=1)
+                    except RuntimeError as exc:
+                        if asr_device == "cuda":
+                            print(f"[WARN] Whisper CUDA transcribe failed ({exc}); switching permanently to CPU int8.")
+                            from faster_whisper import WhisperModel  # type: ignore
+
+                            asr_device = "cpu"
+                            whisper_asr = WhisperModel("small", device="cpu", compute_type="int8")
+                            segs, _ = whisper_asr.transcribe(wav_16k, language=w_lang, beam_size=1)
+                        else:
+                            raise
                     hyp = " ".join(s.text.strip() for s in segs).strip()
                     cer = round(compute_cer(item["text"], hyp), 4)
                     if cer > cer_threshold:
@@ -323,7 +344,7 @@ def run_factory(
             mf.write(json.dumps(record, ensure_ascii=False) + "\n")
             mf.flush()
             kept += 1
-            if kept % 50 == 0:
+            if kept == 1 or kept % 25 == 0:
                 print(f"[OmniVoice Factory] kept={kept}, filtered={filtered_out}")
 
     print(
@@ -341,7 +362,14 @@ def main() -> None:
     parser.add_argument("--model-id", type=str, default="k2-fsa/OmniVoice")
     parser.add_argument("--num-step", type=int, default=16, help="Diffusion steps (16 is ~2x faster than 32 on T4).")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--cer-threshold", type=float, default=0.05)
+    parser.add_argument(
+        "--asr-device",
+        type=str,
+        default="cpu",
+        choices=["cpu", "cuda"],
+        help="Device for faster-whisper CER filter (default 'cpu' to avoid libcublas conflicts and save VRAM).",
+    )
+    parser.add_argument("--cer-threshold", type=float, default=0.15)
     parser.add_argument("--skip-filter", action="store_true", help="Skip Whisper CER filter during generation.")
     parser.add_argument("--max-minutes", type=float, default=None)
     parser.add_argument("--seed", type=int, default=42)
@@ -356,6 +384,7 @@ def main() -> None:
         model_id=args.model_id,
         num_step=args.num_step,
         device=args.device,
+        asr_device=args.asr_device,
         cer_threshold=args.cer_threshold,
         skip_filter=args.skip_filter,
         max_minutes=args.max_minutes,

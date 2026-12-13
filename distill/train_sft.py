@@ -209,6 +209,11 @@ def train_sft(
     device_arg: str = "auto",
     resume: str | None = "auto",
 ) -> Path:
+    if not records:
+        raise ValueError(
+            "Training dataset has 0 records. Check that token extraction produced non-empty shards before running SFT."
+        )
+
     torch.manual_seed(train_cfg.seed)
     random.seed(train_cfg.seed)
     np.random.seed(train_cfg.seed)

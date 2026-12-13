@@ -94,6 +94,10 @@ def extract_tokens(
     dry_run: bool = False,
 ) -> Path:
     rows = _load_manifest(manifests)
+    if not rows:
+        raise ValueError(
+            f"Input manifest(s) contain 0 records: {manifests}. Check previous generation step."
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     shards_dir = out_dir / "shards"
     shards_dir.mkdir(parents=True, exist_ok=True)
