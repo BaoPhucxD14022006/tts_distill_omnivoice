@@ -99,12 +99,53 @@ def _create_dummy_dataset(out_dir: Path, sample_rate: int = 24000) -> Path:
     return manifest_path
 
 
+def _to_mono_float32(audio: Any) -> Any:
+    import numpy as np
+
+    if hasattr(audio, "detach"):
+        audio = audio.detach().cpu().numpy()
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 2:
+        # Collapse channels whether shape is [C, T] (torchcodec) or [T, C] (soundfile/datasets)
+        if arr.shape[0] <= 8 and arr.shape[1] > 8:
+            arr = arr.mean(axis=0)
+        else:
+            arr = arr.mean(axis=-1)
+    elif arr.ndim > 2:
+        arr = arr.reshape(-1)
+    return arr.astype(np.float32)
+
+
+def _extract_audio_array_and_sr(audio_info: Any, default_sr: int) -> tuple[Any, int]:
+    """Handle both legacy datasets dict and datasets>=4 torchcodec AudioDecoder."""
+    if hasattr(audio_info, "get_all_samples"):
+        samples = audio_info.get_all_samples()
+        sr = int(getattr(samples, "sample_rate", default_sr))
+        return _to_mono_float32(samples.data), sr
+
+    if isinstance(audio_info, dict):
+        if "array" in audio_info and audio_info["array"] is not None:
+            sr = int(audio_info.get("sampling_rate", default_sr))
+            return _to_mono_float32(audio_info["array"]), sr
+        if "bytes" in audio_info and audio_info["bytes"] is not None:
+            import io
+            import soundfile as sf
+
+            arr, sr = sf.read(io.BytesIO(audio_info["bytes"]), dtype="float32")
+            return _to_mono_float32(arr), int(sr)
+
+    arr = audio_info["array"]
+    try:
+        sr = int(audio_info["sampling_rate"])
+    except Exception:
+        sr = int(getattr(audio_info, "sampling_rate", default_sr))
+    return _to_mono_float32(arr), sr
+
+
 def _resample_linear(audio: Any, orig_sr: int, target_sr: int) -> Any:
     import numpy as np
 
-    arr = np.asarray(audio, dtype=np.float32)
-    if arr.ndim > 1:
-        arr = arr.mean(axis=-1)
+    arr = _to_mono_float32(audio)
     if orig_sr == target_sr or len(arr) < 2:
         return arr
     target_len = max(1, int(len(arr) * target_sr / float(orig_sr)))
@@ -167,12 +208,11 @@ def _stream_hf_dataset(
         audio_info = sample.get("audio")
         raw_text = _pick_field(sample, text_field, _FALLBACK_TEXT_FIELDS)
         text = clean_tts_text(raw_text) if raw_text else ""
-        if not audio_info or len(text) < 4:
+        if audio_info is None or len(text) < 4:
             rejected += 1
             continue
 
-        arr = audio_info["array"]
-        sr = int(audio_info.get("sampling_rate", target_sr))
+        arr, sr = _extract_audio_array_and_sr(audio_info, target_sr)
         arr = _resample_linear(arr, sr, target_sr)
         ok, dur_s = _passes_audio_quality(arr, target_sr, min_dur_s=min_dur_s, max_dur_s=max_dur_s)
         if not ok:
@@ -237,10 +277,11 @@ def extract_vivos_refs(
             audio_info = sample.get("audio")
             raw_text = _pick_field(sample, "sentence", _FALLBACK_TEXT_FIELDS)
             text = clean_tts_text(raw_text) if raw_text else ""
-            if not audio_info or not text:
+            if audio_info is None or not text:
                 continue
 
-            arr = _resample_linear(audio_info["array"], int(audio_info.get("sampling_rate", target_sr)), target_sr)
+            raw_arr, orig_sr = _extract_audio_array_and_sr(audio_info, target_sr)
+            arr = _resample_linear(raw_arr, orig_sr, target_sr)
             ok, dur_s = _passes_audio_quality(
                 arr, target_sr, min_dur_s=2.8, max_dur_s=7.0, min_rms=0.008, max_clip_ratio=0.02
             )
