@@ -128,6 +128,14 @@ class GroupedQueryAttention(nn.Module):
             scores = scores + attn_mask
             probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
             out = torch.matmul(probs, v_exp)
+        elif seq_len > 1 and offset > 0:
+            # Crucial for KV-cache prefill when text/prefix chunk follows cached voice_state:
+            # query position i (at absolute position offset + i) can attend to keys 0 .. offset + i.
+            causal_mask = torch.triu(
+                torch.full((seq_len, total_len), float("-inf"), device=q.device, dtype=q.dtype),
+                diagonal=offset + 1,
+            )
+            out = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=causal_mask)
         else:
             is_causal = seq_len > 1 and offset == 0
             out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=is_causal)

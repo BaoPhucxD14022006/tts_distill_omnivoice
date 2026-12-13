@@ -190,6 +190,9 @@ def _save_checkpoint(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
     keep_last_k: int = 3,
+    best_val_loss: float = float("inf"),
+    no_improve_evals: int = 0,
+    filename: str | None = None,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -199,10 +202,17 @@ def _save_checkpoint(
         "scaler": scaler.state_dict(),
         "model_cfg": model_cfg.to_dict(),
         "train_cfg": train_cfg.to_dict(),
+        "best_val_loss": best_val_loss,
+        "no_improve_evals": no_improve_evals,
         "torch_rng": torch.get_rng_state(),
         "py_rng": random.getstate(),
         "np_rng": np.random.get_state(),
     }
+    if filename is not None:
+        target = output_dir / filename
+        torch.save(payload, target)
+        return target
+
     ckpt_step = output_dir / f"checkpoint_step_{step:07d}.pt"
     ckpt_latest = output_dir / "checkpoint_latest.pt"
     torch.save(payload, ckpt_step)
@@ -216,6 +226,45 @@ def _save_checkpoint(
     return ckpt_latest
 
 
+@torch.no_grad()
+def _evaluate_val_loss(
+    model: OmniMTPModel,
+    val_loader: DataLoader,
+    device: torch.device,
+    use_amp: bool,
+    cb0_weight: float,
+    mtp_weight: float,
+) -> dict[str, float]:
+    model.eval()
+    total_loss = 0.0
+    total_cb0 = 0.0
+    total_mtp = 0.0
+    n_batches = 0
+    for batch in val_loader:
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+            losses = model.compute_loss(
+                text_ids=batch["text_ids"].to(device),
+                ref_audio_codes=batch["ref_codes"].to(device),
+                target_audio_codes=batch["target_codes"].to(device),
+                text_lens=batch["text_lens"].to(device),
+                ref_lens=batch["ref_lens"].to(device),
+                target_lens=batch["target_lens"].to(device),
+                cb0_weight=cb0_weight,
+                mtp_weight=mtp_weight,
+            )
+        total_loss += float(losses["loss"].item())
+        total_cb0 += float(losses["loss_cb0"].item())
+        total_mtp += float(losses["loss_mtp"].item())
+        n_batches += 1
+    model.train()
+    denom = float(max(1, n_batches))
+    return {
+        "val_loss": total_loss / denom,
+        "val_cb0": total_cb0 / denom,
+        "val_mtp": total_mtp / denom,
+    }
+
+
 def train_sft(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
@@ -224,6 +273,9 @@ def train_sft(
     output_dir: Path,
     device_arg: str = "auto",
     resume: str | None = "auto",
+    val_records: list[dict[str, Any]] | None = None,
+    eval_every: int = 250,
+    early_stop_patience: int = 0,
 ) -> Path:
     if not records:
         raise ValueError(
@@ -253,12 +305,14 @@ def train_sft(
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     start_step = 0
+    best_val_loss = float("inf")
+    no_improve_evals = 0
     resume_path: Path | None = None
     if resume == "auto":
         candidate = output_dir / "checkpoint_latest.pt"
         if candidate.exists():
             resume_path = candidate
-    elif resume:
+    elif resume and resume.lower() != "none":
         resume_path = Path(resume)
 
     if resume_path is not None and resume_path.exists():
@@ -267,6 +321,8 @@ def train_sft(
         optimizer.load_state_dict(ckpt["optimizer"])
         scaler.load_state_dict(ckpt["scaler"])
         start_step = int(ckpt["step"])
+        best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+        no_improve_evals = int(ckpt.get("no_improve_evals", 0))
         if "torch_rng" in ckpt:
             torch.set_rng_state(ckpt["torch_rng"].cpu())
         if "py_rng" in ckpt:
@@ -283,6 +339,17 @@ def train_sft(
         drop_last=False,
         collate_fn=lambda b: collate_distill_batch(b, pad_audio_id=model_cfg.audio_pad_id),
     )
+
+    val_loader: DataLoader | None = None
+    if val_records:
+        val_ds = DistillTokenDataset(records=val_records, tokenizer=tokenizer, seed=train_cfg.seed)
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=train_cfg.batch_size,
+            shuffle=False,
+            drop_last=False,
+            collate_fn=lambda b: collate_distill_batch(b, pad_audio_id=model_cfg.audio_pad_id),
+        )
 
     model.train()
     step = start_step
@@ -366,11 +433,82 @@ def train_sft(
 
                 if step % train_cfg.save_every_steps == 0:
                     _save_checkpoint(
-                        output_dir, step, model, optimizer, scaler, model_cfg, train_cfg, train_cfg.keep_last_k
+                        output_dir,
+                        step,
+                        model,
+                        optimizer,
+                        scaler,
+                        model_cfg,
+                        train_cfg,
+                        train_cfg.keep_last_k,
+                        best_val_loss=best_val_loss,
+                        no_improve_evals=no_improve_evals,
                     )
 
+                if val_loader is not None and eval_every > 0 and (step % eval_every == 0):
+                    val_metrics = _evaluate_val_loss(
+                        model=model,
+                        val_loader=val_loader,
+                        device=device,
+                        use_amp=use_amp,
+                        cb0_weight=train_cfg.cb0_loss_weight,
+                        mtp_weight=train_cfg.mtp_loss_weight,
+                    )
+                    vloss = val_metrics["val_loss"]
+                    if vloss < best_val_loss:
+                        best_val_loss = vloss
+                        no_improve_evals = 0
+                        best_path = _save_checkpoint(
+                            output_dir,
+                            step,
+                            model,
+                            optimizer,
+                            scaler,
+                            model_cfg,
+                            train_cfg,
+                            train_cfg.keep_last_k,
+                            best_val_loss=best_val_loss,
+                            no_improve_evals=no_improve_evals,
+                            filename="checkpoint_best.pt",
+                        )
+                        print(
+                            f"[VAL] step={step} val_loss={vloss:.4f} (NEW BEST -> {best_path.name}) "
+                            f"cb0={val_metrics['val_cb0']:.4f} mtp={val_metrics['val_mtp']:.4f}"
+                        )
+                    else:
+                        no_improve_evals += 1
+                        print(
+                            f"[VAL] step={step} val_loss={vloss:.4f} (best={best_val_loss:.4f}, "
+                            f"no_improve={no_improve_evals}/{early_stop_patience or '-'}) "
+                            f"cb0={val_metrics['val_cb0']:.4f} mtp={val_metrics['val_mtp']:.4f}"
+                        )
+                        if early_stop_patience > 0 and no_improve_evals >= early_stop_patience:
+                            final_ckpt = _save_checkpoint(
+                                output_dir,
+                                step,
+                                model,
+                                optimizer,
+                                scaler,
+                                model_cfg,
+                                train_cfg,
+                                train_cfg.keep_last_k,
+                                best_val_loss=best_val_loss,
+                                no_improve_evals=no_improve_evals,
+                            )
+                            print(f"Early stopping triggered at step {step} (best_val_loss={best_val_loss:.4f}).")
+                            return final_ckpt
+
     final_ckpt = _save_checkpoint(
-        output_dir, step, model, optimizer, scaler, model_cfg, train_cfg, train_cfg.keep_last_k
+        output_dir,
+        step,
+        model,
+        optimizer,
+        scaler,
+        model_cfg,
+        train_cfg,
+        train_cfg.keep_last_k,
+        best_val_loss=best_val_loss,
+        no_improve_evals=no_improve_evals,
     )
     print(f"SFT training finished at step {step}. Latest checkpoint -> {final_ckpt}")
     return final_ckpt
@@ -382,6 +520,7 @@ def main() -> None:
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--precision", type=str, default="fp16", choices=["fp16", "fp32"])
     parser.add_argument("--data-manifest", nargs="*", type=Path, default=None)
+    parser.add_argument("--val-manifest", nargs="*", type=Path, default=None)
     parser.add_argument("--real-manifest", type=Path, default=None)
     parser.add_argument("--synthetic-manifest", type=Path, default=None)
     parser.add_argument("--real-ratio", type=float, default=0.6)
@@ -392,6 +531,8 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=16)
     parser.add_argument("--max-steps", type=int, default=20000)
     parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--eval-every", type=int, default=250)
+    parser.add_argument("--early-stop-patience", type=int, default=0, help="Stop after N non-improving val evals (0=off).")
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--warmup-steps", type=int, default=500)
@@ -425,6 +566,8 @@ def main() -> None:
         seed=train_cfg.seed,
     )
 
+    val_records = _load_records(args.val_manifest) if args.val_manifest else None
+
     train_sft(
         model_cfg=model_cfg,
         train_cfg=train_cfg,
@@ -433,6 +576,9 @@ def main() -> None:
         output_dir=args.output_dir,
         device_arg=args.device,
         resume=args.resume,
+        val_records=val_records,
+        eval_every=args.eval_every,
+        early_stop_patience=args.early_stop_patience,
     )
 
 
