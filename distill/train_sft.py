@@ -133,15 +133,29 @@ def build_mixed_records(
         syn_rows = _load_records([synthetic_manifest])
         if not real_rows or not syn_rows:
             return real_rows + syn_rows
-        # Oversample smaller split cleanly to match target real:synthetic ratio
-        total = max(len(real_rows), len(syn_rows))
-        n_real = max(1, int(total * real_ratio))
-        n_syn = max(1, total - n_real)
+        # Preserve 100% of both datasets and oversample the smaller split to match target real:synthetic ratio
+        ratio = min(0.99, max(0.01, float(real_ratio)))
         rng = random.Random(seed)
-        mixed = [real_rows[i % len(real_rows)] for i in range(n_real)] + [
-            syn_rows[i % len(syn_rows)] for i in range(n_syn)
+        real_shuffled = list(real_rows)
+        syn_shuffled = list(syn_rows)
+        rng.shuffle(real_shuffled)
+        rng.shuffle(syn_shuffled)
+        total = max(
+            math.ceil(len(real_shuffled) / ratio),
+            math.ceil(len(syn_shuffled) / (1.0 - ratio)),
+        )
+        n_real = max(len(real_shuffled), int(round(total * ratio)))
+        n_syn = max(len(syn_shuffled), int(round(total * (1.0 - ratio))))
+        mixed = [real_shuffled[i % len(real_shuffled)] for i in range(n_real)] + [
+            syn_shuffled[i % len(syn_shuffled)] for i in range(n_syn)
         ]
         rng.shuffle(mixed)
+        print(
+            f"[Mix] real={len(real_rows)}->{n_real} ({100.0 * n_real / len(mixed):.1f}%) | "
+            f"synthetic={len(syn_rows)}->{n_syn} ({100.0 * n_syn / len(mixed):.1f}%) | "
+            f"total_per_epoch={len(mixed)}",
+            flush=True,
+        )
         return mixed
 
     if not data_manifest:
@@ -343,7 +357,7 @@ def train_sft(
             random.setstate(ckpt["py_rng"])
         if "np_rng" in ckpt:
             np.random.set_state(ckpt["np_rng"])
-        print(f"Resumed SFT from {resume_path} at step {start_step}")
+        print(f"Resumed SFT from {resume_path} at step {start_step}", flush=True)
 
     dataset = DistillTokenDataset(
         records=records,
@@ -406,7 +420,7 @@ def train_sft(
                         best_val_loss=best_val_loss,
                         no_improve_evals=no_improve_evals,
                     )
-                    print(f"Reached --max-minutes ({train_cfg.max_minutes}m). Saved cleanly -> {saved}")
+                    print(f"Reached --max-minutes ({train_cfg.max_minutes}m). Saved cleanly -> {saved}", flush=True)
                     return saved
 
             text_ids = batch["text_ids"].to(device)
@@ -461,7 +475,8 @@ def train_sft(
                         f"loss={accum_loss / denom:.4f} "
                         f"cb0={accum_cb0 / denom:.4f} "
                         f"mtp={accum_mtp / denom:.4f} "
-                        f"lr={lr_now:.2e}"
+                        f"lr={lr_now:.2e}",
+                        flush=True,
                     )
                 accum_loss = 0.0
                 accum_cb0 = 0.0
@@ -510,14 +525,16 @@ def train_sft(
                         )
                         print(
                             f"[VAL] step={step} val_loss={vloss:.4f} (NEW BEST -> {best_path.name}) "
-                            f"cb0={val_metrics['val_cb0']:.4f} mtp={val_metrics['val_mtp']:.4f}"
+                            f"cb0={val_metrics['val_cb0']:.4f} mtp={val_metrics['val_mtp']:.4f}",
+                            flush=True,
                         )
                     else:
                         no_improve_evals += 1
                         print(
                             f"[VAL] step={step} val_loss={vloss:.4f} (best={best_val_loss:.4f}, "
                             f"no_improve={no_improve_evals}/{early_stop_patience or '-'}) "
-                            f"cb0={val_metrics['val_cb0']:.4f} mtp={val_metrics['val_mtp']:.4f}"
+                            f"cb0={val_metrics['val_cb0']:.4f} mtp={val_metrics['val_mtp']:.4f}",
+                            flush=True,
                         )
                         if early_stop_patience > 0 and no_improve_evals >= early_stop_patience:
                             final_ckpt = _save_checkpoint(
@@ -532,7 +549,7 @@ def train_sft(
                                 best_val_loss=best_val_loss,
                                 no_improve_evals=no_improve_evals,
                             )
-                            print(f"Early stopping triggered at step {step} (best_val_loss={best_val_loss:.4f}).")
+                            print(f"Early stopping triggered at step {step} (best_val_loss={best_val_loss:.4f}).", flush=True)
                             return final_ckpt
 
     final_ckpt = _save_checkpoint(
@@ -547,7 +564,7 @@ def train_sft(
         best_val_loss=best_val_loss,
         no_improve_evals=no_improve_evals,
     )
-    print(f"SFT training finished at step {step}. Latest checkpoint -> {final_ckpt}")
+    print(f"SFT training finished at step {step}. Latest checkpoint -> {final_ckpt}", flush=True)
     return final_ckpt
 
 
