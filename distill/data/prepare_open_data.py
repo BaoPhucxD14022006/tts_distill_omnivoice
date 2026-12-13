@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
+import sys
 import unicodedata
 import wave
 from pathlib import Path
@@ -12,6 +14,7 @@ from typing import Any
 _SPACE_RE = re.compile(r"\s+")
 _FALLBACK_TEXT_FIELDS = ("text", "text_normalized", "sentence", "transcript", "transcription")
 _FALLBACK_SPEAKER_FIELDS = ("speaker_id", "speaker", "channel", "client_id", "voice", "reader_id")
+_DEFAULT_VIVOS_DATASETS = ("namfam/vivos-tts", "HaniAI/vivos-vi-asr", "quocanh34/viet_vivos")
 
 
 def clean_tts_text(text: str) -> str:
@@ -95,7 +98,7 @@ def _create_dummy_dataset(out_dir: Path, sample_rate: int = 24000) -> Path:
             row["sample_rate"] = sample_rate
             mf.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    print(f"Created dummy VI+EN dataset ({len(rows)} items) -> {manifest_path}")
+    print(f"Created dummy VI+EN dataset ({len(rows)} items) -> {manifest_path}", flush=True)
     return manifest_path
 
 
@@ -196,10 +199,12 @@ def _stream_hf_dataset(
     ds = load_dataset(dataset_name, config_name, split=split, streaming=True)
     ds = ds.cast_column("audio", Audio(sampling_rate=target_sr))
 
+    print(f"[{dataset_name}] Streaming up to {max_hours:.2f}h (split={split})...", flush=True)
     collected_s = 0.0
     max_s = max_hours * 3600.0
     count = 0
     rejected = 0
+    error_logs = 0
     ds_tag = dataset_name.split("/")[-1]
 
     for idx, sample in enumerate(ds):
@@ -212,20 +217,27 @@ def _stream_hf_dataset(
             rejected += 1
             continue
 
-        arr, sr = _extract_audio_array_and_sr(audio_info, target_sr)
-        arr = _resample_linear(arr, sr, target_sr)
-        ok, dur_s = _passes_audio_quality(arr, target_sr, min_dur_s=min_dur_s, max_dur_s=max_dur_s)
-        if not ok:
-            rejected += 1
-            continue
+        try:
+            arr, sr = _extract_audio_array_and_sr(audio_info, target_sr)
+            arr = _resample_linear(arr, sr, target_sr)
+            ok, dur_s = _passes_audio_quality(arr, target_sr, min_dur_s=min_dur_s, max_dur_s=max_dur_s)
+            if not ok:
+                rejected += 1
+                continue
 
-        spk_raw = _pick_field(sample, speaker_field, _FALLBACK_SPEAKER_FIELDS)
-        spk_str = str(spk_raw) if spk_raw is not None else f"utt_{idx}"
-        spk_id = f"{lang}_{ds_tag}_{spk_str}"
-        utt_id = f"{lang}_{ds_tag}_{idx:07d}"
-        wav_path = out_audio_dir / f"{utt_id}.wav"
-        wav_path.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(wav_path), arr, target_sr, subtype="PCM_16")
+            spk_raw = _pick_field(sample, speaker_field, _FALLBACK_SPEAKER_FIELDS)
+            spk_str = str(spk_raw) if spk_raw is not None else f"utt_{idx}"
+            spk_id = f"{lang}_{ds_tag}_{spk_str}"
+            utt_id = f"{lang}_{ds_tag}_{idx:07d}"
+            wav_path = out_audio_dir / f"{utt_id}.wav"
+            wav_path.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(wav_path), arr, target_sr, subtype="PCM_16")
+        except Exception as exc:
+            rejected += 1
+            if error_logs < 5:
+                print(f"[{dataset_name}] Skipping sample {idx} due to audio error: {exc}", flush=True)
+                error_logs += 1
+            continue
 
         row = {
             "id": utt_id,
@@ -241,9 +253,11 @@ def _stream_hf_dataset(
         collected_s += dur_s
         count += 1
         if count % 500 == 0:
-            print(f"[{dataset_name}] collected={count} ({collected_s / 3600.0:.2f}h), filtered={rejected}")
+            manifest_file.flush()
+            print(f"[{dataset_name}] collected={count} ({collected_s / 3600.0:.2f}h), filtered={rejected}", flush=True)
 
-    print(f"[{dataset_name}] Collected {count} clips ({collected_s / 3600.0:.2f} hours, filtered={rejected})")
+    manifest_file.flush()
+    print(f"[{dataset_name}] Collected {count} clips ({collected_s / 3600.0:.2f} hours, filtered={rejected})", flush=True)
     return collected_s
 
 
@@ -252,16 +266,33 @@ def extract_vivos_refs(
     refs_dir: Path,
     target_sr: int = 24000,
     split: str = "test",
+    dataset_name: str = "namfam/vivos-tts",
 ) -> Path:
-    """Extract clean distinct-speaker reference WAVs from AILAB-VNUHCM/vivos for Zero-shot VC eval."""
+    """Extract clean distinct-speaker reference WAVs from a Parquet VIVOS dataset for Zero-shot VC eval."""
     import soundfile as sf
     from datasets import Audio, load_dataset
 
     refs_dir.mkdir(parents=True, exist_ok=True)
     manifest_out = refs_dir / "vivos_eval_refs.jsonl"
 
-    ds = load_dataset("AILAB-VNUHCM/vivos", split=split, streaming=True)
-    ds = ds.cast_column("audio", Audio(sampling_rate=target_sr))
+    candidates = list(dict.fromkeys([dataset_name, *_DEFAULT_VIVOS_DATASETS]))
+    ds = None
+    active_dataset = dataset_name
+    last_exc: Exception | None = None
+    for cand in candidates:
+        try:
+            print(f"[VIVOS Eval Refs] Streaming {cand} (split={split})...", flush=True)
+            ds_cand = load_dataset(cand, split=split, streaming=True)
+            ds = ds_cand.cast_column("audio", Audio(sampling_rate=target_sr))
+            active_dataset = cand
+            break
+        except Exception as exc:
+            last_exc = exc
+            print(f"[VIVOS Eval Refs] Could not load {cand}: {exc}", flush=True)
+
+    if ds is None:
+        assert last_exc is not None
+        raise last_exc
 
     seen_speakers: set[str] = set()
     saved = 0
@@ -280,34 +311,39 @@ def extract_vivos_refs(
             if audio_info is None or not text:
                 continue
 
-            raw_arr, orig_sr = _extract_audio_array_and_sr(audio_info, target_sr)
-            arr = _resample_linear(raw_arr, orig_sr, target_sr)
-            ok, dur_s = _passes_audio_quality(
-                arr, target_sr, min_dur_s=2.8, max_dur_s=7.0, min_rms=0.008, max_clip_ratio=0.02
-            )
-            if not ok:
+            try:
+                raw_arr, orig_sr = _extract_audio_array_and_sr(audio_info, target_sr)
+                arr = _resample_linear(raw_arr, orig_sr, target_sr)
+                ok, dur_s = _passes_audio_quality(
+                    arr, target_sr, min_dur_s=2.8, max_dur_s=7.0, min_rms=0.008, max_clip_ratio=0.02
+                )
+                if not ok:
+                    continue
+
+                wav_path = refs_dir / f"vivos_ref_{saved + 1:02d}_{spk_id}.wav"
+                sf.write(str(wav_path), arr, target_sr, subtype="PCM_16")
+            except Exception:
                 continue
 
             seen_speakers.add(spk_id)
             saved += 1
-            wav_path = refs_dir / f"vivos_ref_{saved:02d}_{spk_id}.wav"
-            sf.write(str(wav_path), arr, target_sr, subtype="PCM_16")
             mf.write(
                 json.dumps(
                     {
                         "id": f"vivos_ref_{saved:02d}",
                         "speaker_id": f"vivos_{spk_id}",
                         "text": text,
-                        "ref_audio": str(wav_path.as_posix()),
+                        "ref_audio": wav_path.name,
                         "duration_s": round(dur_s, 3),
                         "sample_rate": target_sr,
+                        "source": active_dataset,
                     },
                     ensure_ascii=False,
                 )
                 + "\n"
             )
 
-    print(f"[VIVOS Eval Refs] Extracted {saved} unseen speaker references -> {manifest_out}")
+    print(f"[VIVOS Eval Refs] Extracted {saved} unseen speaker references ({active_dataset}) -> {manifest_out}", flush=True)
     return manifest_out
 
 
@@ -338,6 +374,12 @@ def main() -> None:
 
     parser.add_argument("--extract-vivos-refs", type=int, default=0, help="Extract N distinct VIVOS test speakers for eval.")
     parser.add_argument("--vivos-refs-dir", type=Path, default=Path("benchmark/dataset/refs"))
+    parser.add_argument(
+        "--vivos-dataset",
+        type=str,
+        default="namfam/vivos-tts",
+        help="Parquet HF dataset for VIVOS eval refs (with automatic fallback mirrors).",
+    )
 
     parser.add_argument("--sample-rate", type=int, default=24000)
     parser.add_argument("--create-dummy", action="store_true", help="Create tiny dummy dataset for offline testing.")
@@ -352,6 +394,7 @@ def main() -> None:
             num_refs=args.extract_vivos_refs,
             refs_dir=args.vivos_refs_dir,
             target_sr=args.sample_rate,
+            dataset_name=args.vivos_dataset,
         )
 
     if args.max_hours_vi <= 0 and args.phoaudiobook_hours <= 0 and args.max_hours_en <= 0:
@@ -402,8 +445,12 @@ def main() -> None:
                 target_sr=args.sample_rate,
             )
 
-    print(f"Real VI+EN manifest saved -> {manifest_path}")
+    print(f"Real VI+EN manifest saved -> {manifest_path}", flush=True)
 
 
 if __name__ == "__main__":
     main()
+    # Bypass Py_Finalize/threading._shutdown deadlocks from datasets>=4 streaming threads (fsspec/pyarrow/torchcodec) after early break.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)

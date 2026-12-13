@@ -30,7 +30,7 @@ class ModelConfig:
 
     max_seq_len: int = 2048
     rope_theta: float = 10000.0
-    dropout: float = 0.0
+    dropout: float = 0.1
 
     @property
     def audio_vocab_size(self) -> int:
@@ -57,6 +57,7 @@ class ModelConfig:
             mtp_n_heads=4,
             mtp_d_ff=192,
             max_seq_len=512,
+            dropout=0.0,
         )
 
     @classmethod
@@ -88,6 +89,8 @@ class TrainConfig:
 
     cb0_loss_weight: float = 1.0
     mtp_loss_weight: float = 0.7
+    label_smoothing: float = 0.05
+    prompt_drop_prob: float = 0.15
 
     max_steps: int = 20000
     save_every_steps: int = 500

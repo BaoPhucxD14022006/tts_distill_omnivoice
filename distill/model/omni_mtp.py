@@ -77,6 +77,7 @@ class GroupedQueryAttention(nn.Module):
         max_seq_len: int = 2048,
         rope_theta: float = 10000.0,
         use_rope: bool = True,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         assert d_model % n_heads == 0, "d_model must be divisible by n_heads"
@@ -86,11 +87,13 @@ class GroupedQueryAttention(nn.Module):
         self.n_rep = n_heads // n_kv_heads
         self.head_dim = d_model // n_heads
         self.use_rope = use_rope
+        self.dropout = float(dropout)
 
         self.q_proj = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(n_heads * self.head_dim, d_model, bias=False)
+        self.attn_drop = nn.Dropout(self.dropout)
 
         self.rope = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len, theta=rope_theta) if use_rope else None
 
@@ -122,11 +125,13 @@ class GroupedQueryAttention(nn.Module):
             k_exp, v_exp = k, v
 
         total_len = k_exp.shape[2]
+        drop_p = self.dropout if self.training else 0.0
         if attn_mask is not None:
             # Explicit additive or boolean mask [B, 1, seq_len, total_len]
             scores = torch.matmul(q, k_exp.transpose(-2, -1)) / math.sqrt(self.head_dim)
             scores = scores + attn_mask
             probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+            probs = self.attn_drop(probs)
             out = torch.matmul(probs, v_exp)
         elif seq_len > 1 and offset > 0:
             # Crucial for KV-cache prefill when text/prefix chunk follows cached voice_state:
@@ -135,10 +140,10 @@ class GroupedQueryAttention(nn.Module):
                 torch.full((seq_len, total_len), float("-inf"), device=q.device, dtype=q.dtype),
                 diagonal=offset + 1,
             )
-            out = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=causal_mask)
+            out = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=causal_mask, dropout_p=drop_p)
         else:
             is_causal = seq_len > 1 and offset == 0
-            out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=is_causal)
+            out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=is_causal, dropout_p=drop_p)
 
         out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         return self.o_proj(out), present_kv
@@ -165,6 +170,7 @@ class TransformerBlock(nn.Module):
         max_seq_len: int = 2048,
         rope_theta: float = 10000.0,
         use_rope: bool = True,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.attn_norm = RMSNorm(d_model)
@@ -175,9 +181,11 @@ class TransformerBlock(nn.Module):
             max_seq_len=max_seq_len,
             rope_theta=rope_theta,
             use_rope=use_rope,
+            dropout=dropout,
         )
         self.ffn_norm = RMSNorm(d_model)
         self.ffn = SwiGLU(d_model, d_ff)
+        self.resid_drop = nn.Dropout(dropout)
 
     def forward(
         self,
@@ -186,8 +194,8 @@ class TransformerBlock(nn.Module):
         attn_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         attn_out, present_kv = self.attn(self.attn_norm(x), past_kv=past_kv, attn_mask=attn_mask)
-        x = x + attn_out
-        x = x + self.ffn(self.ffn_norm(x))
+        x = x + self.resid_drop(attn_out)
+        x = x + self.resid_drop(self.ffn(self.ffn_norm(x)))
         return x, present_kv
 
 
@@ -210,10 +218,12 @@ class LocalMTPHead(nn.Module):
                     d_ff=cfg.mtp_d_ff,
                     max_seq_len=cfg.num_codebooks + 2,
                     use_rope=False,
+                    dropout=cfg.dropout,
                 )
                 for _ in range(cfg.mtp_n_layers)
             ]
         )
+        self.in_drop = nn.Dropout(cfg.dropout)
         self.norm = RMSNorm(cfg.mtp_d_model)
         self.out_heads = nn.ModuleList(
             [nn.Linear(cfg.mtp_d_model, cfg.codebook_size, bias=False) for _ in range(cfg.num_codebooks - 1)]
@@ -231,7 +241,7 @@ class LocalMTPHead(nn.Module):
         for k in range(self.cfg.num_codebooks - 1):
             seq_tokens.append(self.cb_embeds[k](prev_codes[:, k]))
         # [N, K, mtp_d_model]
-        x = torch.stack(seq_tokens, dim=1)
+        x = self.in_drop(torch.stack(seq_tokens, dim=1))
         for layer in self.layers:
             x, _ = layer(x)
         x = self.norm(x)
@@ -307,23 +317,46 @@ class OmniMTPModel(nn.Module):
                     max_seq_len=cfg.max_seq_len,
                     rope_theta=cfg.rope_theta,
                     use_rope=True,
+                    dropout=cfg.dropout,
                 )
                 for _ in range(cfg.n_layers)
             ]
         )
+        self.emb_drop = nn.Dropout(cfg.dropout)
         self.norm = RMSNorm(cfg.d_model)
         self.cb0_head = nn.Linear(cfg.d_model, cfg.audio_vocab_size, bias=False)
         self.mtp_head = LocalMTPHead(cfg)
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        """Standard GPT/LLaMA initialization so embedding variance matches transformer depth."""
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+            elif isinstance(module, nn.Embedding):
+                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+        backbone_resid_std = 0.02 / math.sqrt(2.0 * max(1, self.cfg.n_layers))
+        for layer in self.layers:
+            nn.init.normal_(layer.attn.o_proj.weight, mean=0.0, std=backbone_resid_std)
+            nn.init.normal_(layer.ffn.down_proj.weight, mean=0.0, std=backbone_resid_std)
+
+        mtp_resid_std = 0.02 / math.sqrt(2.0 * max(1, self.cfg.mtp_n_layers))
+        for layer in self.mtp_head.layers:
+            nn.init.normal_(layer.attn.o_proj.weight, mean=0.0, std=mtp_resid_std)
+            nn.init.normal_(layer.ffn.down_proj.weight, mean=0.0, std=mtp_resid_std)
 
     def set_gradient_checkpointing(self, enabled: bool) -> None:
         self.gradient_checkpointing = enabled
 
     def embed_audio_frames(self, audio_codes: torch.Tensor) -> torch.Tensor:
-        """Sum embeddings across all K codebooks: audio_codes [B, T, K] -> [B, T, d_model]."""
+        """Sum embeddings across K codebooks and scale by 1/sqrt(K) to match text embedding variance."""
         emb = self.audio_embeds[0](audio_codes[..., 0])
         for k in range(1, self.cfg.num_codebooks):
             emb = emb + self.audio_embeds[k](audio_codes[..., k])
-        return emb
+        return emb * (1.0 / math.sqrt(float(self.cfg.num_codebooks)))
 
     def _run_backbone(
         self,
@@ -331,7 +364,7 @@ class OmniMTPModel(nn.Module):
         past_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
         attn_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
-        x = inputs_embeds
+        x = self.emb_drop(inputs_embeds)
         new_kvs: list[tuple[torch.Tensor, torch.Tensor]] = []
         for idx, layer in enumerate(self.layers):
             past = past_kvs[idx] if past_kvs is not None else None
@@ -357,6 +390,7 @@ class OmniMTPModel(nn.Module):
         target_lens: torch.Tensor,
         cb0_weight: float = 1.0,
         mtp_weight: float = 0.7,
+        label_smoothing: float = 0.0,
     ) -> dict[str, torch.Tensor]:
         """
         Compute teacher-forced Cross-Entropy on [ref_audio | text | BOS_frame | target_audio | EOS].
@@ -440,7 +474,7 @@ class OmniMTPModel(nn.Module):
         all_h_cb0 = torch.cat(cb0_hidden_list, dim=0)
         all_lbl_cb0 = torch.cat(cb0_labels_list, dim=0)
         cb0_logits = self.cb0_head(all_h_cb0)
-        loss_cb0 = F.cross_entropy(cb0_logits, all_lbl_cb0)
+        loss_cb0 = F.cross_entropy(cb0_logits, all_lbl_cb0, label_smoothing=label_smoothing)
 
         if mtp_hidden_list:
             all_h_mtp = torch.cat(mtp_hidden_list, dim=0)
@@ -450,6 +484,7 @@ class OmniMTPModel(nn.Module):
             loss_mtp = F.cross_entropy(
                 mtp_logits.reshape(-1, self.cfg.codebook_size),
                 mtp_targets.reshape(-1),
+                label_smoothing=label_smoothing,
             )
         else:
             loss_mtp = torch.zeros((), device=device, dtype=loss_cb0.dtype)

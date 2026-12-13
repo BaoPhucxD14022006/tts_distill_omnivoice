@@ -58,12 +58,15 @@ class DistillTokenDataset(Dataset):
         tokenizer: Tokenizer,
         max_ref_frames: int = 62,  # ~5.0s at 12.5 Hz
         max_target_frames: int = 250,  # ~20s at 12.5 Hz
+        prompt_drop_prob: float = 0.15,
+        is_val: bool = False,
         seed: int = 42,
     ) -> None:
         self.records = records
         self.tokenizer = tokenizer
         self.max_ref_frames = max_ref_frames
         self.max_target_frames = max_target_frames
+        self.prompt_drop_prob = 0.0 if is_val else float(prompt_drop_prob)
         self.rng = random.Random(seed)
 
         self.by_speaker: dict[str, list[int]] = {}
@@ -84,16 +87,24 @@ class DistillTokenDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         rec = self.records[idx]
         target_codes = self._load_codes(rec)[: self.max_target_frames]
+        num_cb = target_codes.shape[1]
 
         spk = str(rec.get("speaker_id", "default"))
-        candidates = [c for c in self.by_speaker.get(spk, []) if c != idx]
-        if candidates:
+        cur_id = rec.get("id")
+        cur_path = rec.get("codes_path")
+        candidates = [
+            c
+            for c in self.by_speaker.get(spk, [])
+            if c != idx
+            and (self.records[c].get("id") != cur_id or self.records[c].get("codes_path") != cur_path)
+        ]
+
+        # Only pair a distinct utterance from the same speaker; NEVER slice target_codes into ref_codes.
+        if candidates and self.rng.random() >= self.prompt_drop_prob:
             ref_rec = self.records[self.rng.choice(candidates)]
             ref_codes = self._load_codes(ref_rec)[: self.max_ref_frames]
         else:
-            # Fallback: slice leading frames (up to 3s) as prompt when speaker has 1 utterance
-            split_frames = min(37, max(4, target_codes.shape[0] // 3))
-            ref_codes = target_codes[:split_frames]
+            ref_codes = torch.empty((0, num_cb), dtype=torch.long)
 
         text_ids = encode_prompt(
             self.tokenizer,
@@ -142,7 +153,7 @@ def collate_distill_batch(batch: list[dict[str, torch.Tensor]], pad_audio_id: in
     bsz = len(batch)
     num_cb = batch[0]["target_codes"].shape[1]
     max_text = max(b["text_ids"].shape[0] for b in batch)
-    max_ref = max(b["ref_codes"].shape[0] for b in batch)
+    max_ref = max(1, max(b["ref_codes"].shape[0] for b in batch))
     max_tgt = max(b["target_codes"].shape[0] for b in batch)
 
     text_ids = torch.zeros((bsz, max_text), dtype=torch.long)
@@ -157,7 +168,8 @@ def collate_distill_batch(batch: list[dict[str, torch.Tensor]], pad_audio_id: in
         r_l = b["ref_codes"].shape[0]
         tg_l = b["target_codes"].shape[0]
         text_ids[i, :tx_l] = b["text_ids"]
-        ref_codes[i, :r_l, :] = b["ref_codes"]
+        if r_l > 0:
+            ref_codes[i, :r_l, :] = b["ref_codes"]
         target_codes[i, :tg_l, :] = b["target_codes"]
         text_lens[i] = tx_l
         ref_lens[i] = r_l
@@ -234,6 +246,7 @@ def _evaluate_val_loss(
     use_amp: bool,
     cb0_weight: float,
     mtp_weight: float,
+    label_smoothing: float = 0.0,
 ) -> dict[str, float]:
     model.eval()
     total_loss = 0.0
@@ -251,6 +264,7 @@ def _evaluate_val_loss(
                 target_lens=batch["target_lens"].to(device),
                 cb0_weight=cb0_weight,
                 mtp_weight=mtp_weight,
+                label_smoothing=label_smoothing,
             )
         total_loss += float(losses["loss"].item())
         total_cb0 += float(losses["loss_cb0"].item())
@@ -331,7 +345,13 @@ def train_sft(
             np.random.set_state(ckpt["np_rng"])
         print(f"Resumed SFT from {resume_path} at step {start_step}")
 
-    dataset = DistillTokenDataset(records=records, tokenizer=tokenizer, seed=train_cfg.seed)
+    dataset = DistillTokenDataset(
+        records=records,
+        tokenizer=tokenizer,
+        prompt_drop_prob=train_cfg.prompt_drop_prob,
+        is_val=False,
+        seed=train_cfg.seed,
+    )
     loader = DataLoader(
         dataset,
         batch_size=train_cfg.batch_size,
@@ -342,7 +362,13 @@ def train_sft(
 
     val_loader: DataLoader | None = None
     if val_records:
-        val_ds = DistillTokenDataset(records=val_records, tokenizer=tokenizer, seed=train_cfg.seed)
+        val_ds = DistillTokenDataset(
+            records=val_records,
+            tokenizer=tokenizer,
+            prompt_drop_prob=0.0,
+            is_val=True,
+            seed=train_cfg.seed,
+        )
         val_loader = DataLoader(
             val_ds,
             batch_size=train_cfg.batch_size,
@@ -369,7 +395,16 @@ def train_sft(
                 elapsed_min = (time.monotonic() - start_wall) / 60.0
                 if elapsed_min >= train_cfg.max_minutes:
                     saved = _save_checkpoint(
-                        output_dir, step, model, optimizer, scaler, model_cfg, train_cfg, train_cfg.keep_last_k
+                        output_dir,
+                        step,
+                        model,
+                        optimizer,
+                        scaler,
+                        model_cfg,
+                        train_cfg,
+                        train_cfg.keep_last_k,
+                        best_val_loss=best_val_loss,
+                        no_improve_evals=no_improve_evals,
                     )
                     print(f"Reached --max-minutes ({train_cfg.max_minutes}m). Saved cleanly -> {saved}")
                     return saved
@@ -391,6 +426,7 @@ def train_sft(
                     target_lens=target_lens,
                     cb0_weight=train_cfg.cb0_loss_weight,
                     mtp_weight=train_cfg.mtp_loss_weight,
+                    label_smoothing=train_cfg.label_smoothing,
                 )
                 scaled_loss = losses["loss"] / float(train_cfg.grad_accum_steps)
 
@@ -453,6 +489,7 @@ def train_sft(
                         use_amp=use_amp,
                         cb0_weight=train_cfg.cb0_loss_weight,
                         mtp_weight=train_cfg.mtp_loss_weight,
+                        label_smoothing=train_cfg.label_smoothing,
                     )
                     vloss = val_metrics["val_loss"]
                     if vloss < best_val_loss:
@@ -536,6 +573,9 @@ def main() -> None:
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--warmup-steps", type=int, default=500)
+    parser.add_argument("--dropout", type=float, default=None, help="Override ModelConfig dropout.")
+    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--prompt-drop-prob", type=float, default=0.15)
     parser.add_argument("--max-minutes", type=float, default=None)
     parser.add_argument("--no-grad-ckpt", action="store_true")
     parser.add_argument("--resume", type=str, default="auto")
@@ -544,6 +584,8 @@ def main() -> None:
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     model_cfg = ModelConfig.from_preset(args.preset)
     model_cfg.vocab_size = tokenizer.get_vocab_size()
+    if args.dropout is not None:
+        model_cfg.dropout = float(args.dropout)
 
     train_cfg = TrainConfig(
         precision=args.precision,
@@ -552,6 +594,8 @@ def main() -> None:
         gradient_checkpointing=not args.no_grad_ckpt,
         lr=args.lr,
         warmup_steps=args.warmup_steps,
+        label_smoothing=args.label_smoothing,
+        prompt_drop_prob=args.prompt_drop_prob,
         max_steps=args.max_steps,
         save_every_steps=args.save_every,
         log_every_steps=args.log_every,
