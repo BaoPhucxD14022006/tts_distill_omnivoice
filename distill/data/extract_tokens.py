@@ -56,10 +56,18 @@ def _encode_mimi_batch(
         if wav.ndim > 1:
             wav = wav.mean(axis=-1)
         if sr != target_sr and len(wav) > 1:
-            t_len = max(1, int(len(wav) * target_sr / float(sr)))
-            x_old = np.linspace(0.0, 1.0, len(wav))
-            x_new = np.linspace(0.0, 1.0, t_len)
-            wav = np.interp(x_new, x_old, wav).astype(np.float32)
+            try:
+                import torchaudio
+
+                wav = torchaudio.functional.resample(
+                    torch.from_numpy(wav).unsqueeze(0), orig_freq=sr, new_freq=target_sr
+                ).squeeze(0).numpy().astype(np.float32)
+            except ImportError:
+                from math import gcd
+                from scipy.signal import resample_poly
+
+                g = gcd(int(sr), int(target_sr))
+                wav = resample_poly(wav, int(target_sr) // g, int(sr) // g).astype(np.float32)
         waves.append(wav)
 
     inputs = feature_extractor(

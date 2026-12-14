@@ -146,15 +146,30 @@ def _extract_audio_array_and_sr(audio_info: Any, default_sr: int) -> tuple[Any, 
 
 
 def _resample_linear(audio: Any, orig_sr: int, target_sr: int) -> Any:
+    """Anti-aliased resampling via torchaudio or scipy polyphase (with safe linear fallback)."""
     import numpy as np
 
     arr = _to_mono_float32(audio)
     if orig_sr == target_sr or len(arr) < 2:
         return arr
-    target_len = max(1, int(len(arr) * target_sr / float(orig_sr)))
-    x_old = np.linspace(0.0, 1.0, len(arr))
-    x_new = np.linspace(0.0, 1.0, target_len)
-    return np.interp(x_new, x_old, arr).astype(np.float32)
+    try:
+        import torch
+        import torchaudio
+
+        wav_t = torch.from_numpy(arr).unsqueeze(0)
+        return torchaudio.functional.resample(wav_t, orig_freq=orig_sr, new_freq=target_sr).squeeze(0).numpy().astype(np.float32)
+    except ImportError:
+        try:
+            from math import gcd
+            from scipy.signal import resample_poly
+
+            g = gcd(int(orig_sr), int(target_sr))
+            return resample_poly(arr, int(target_sr) // g, int(orig_sr) // g).astype(np.float32)
+        except ImportError:
+            target_len = max(1, int(len(arr) * target_sr / float(orig_sr)))
+            x_old = np.linspace(0.0, 1.0, len(arr))
+            x_new = np.linspace(0.0, 1.0, target_len)
+            return np.interp(x_new, x_old, arr).astype(np.float32)
 
 
 def _passes_audio_quality(

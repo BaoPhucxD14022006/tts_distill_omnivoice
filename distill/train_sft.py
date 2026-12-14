@@ -62,12 +62,26 @@ class DistillTokenDataset(Dataset):
         is_val: bool = False,
         seed: int = 42,
     ) -> None:
-        self.records = records
         self.tokenizer = tokenizer
         self.max_ref_frames = max_ref_frames
         self.max_target_frames = max_target_frames
         self.prompt_drop_prob = 0.0 if is_val else float(prompt_drop_prob)
         self.rng = random.Random(seed)
+
+        # Filter clips exceeding max_target_frames to avoid teaching fake mid-sentence EOS
+        filtered = [
+            rec for rec in records
+            if not isinstance(rec.get("num_frames"), (int, float)) or int(rec["num_frames"]) <= max_target_frames
+        ]
+        if len(filtered) < len(records) and filtered:
+            print(
+                f"[Dataset] Filtered {len(records) - len(filtered)} clips with num_frames > {max_target_frames} "
+                f"(kept {len(filtered)}).",
+                flush=True,
+            )
+            self.records = filtered
+        else:
+            self.records = records
 
         self.by_speaker: dict[str, list[int]] = {}
         for idx, rec in enumerate(self.records):
@@ -86,7 +100,9 @@ class DistillTokenDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         rec = self.records[idx]
-        target_codes = self._load_codes(rec)[: self.max_target_frames]
+        raw_target = self._load_codes(rec)
+        target_truncated = raw_target.shape[0] > self.max_target_frames
+        target_codes = raw_target[: self.max_target_frames]
         num_cb = target_codes.shape[1]
 
         spk = str(rec.get("speaker_id", "default"))
@@ -99,12 +115,20 @@ class DistillTokenDataset(Dataset):
             and (self.records[c].get("id") != cur_id or self.records[c].get("codes_path") != cur_path)
         ]
 
-        # Only pair a distinct utterance from the same speaker; NEVER slice target_codes into ref_codes.
+        # Only pair a distinct utterance from the same speaker; include BOTH ref_text & ref_audio for 1-shot VC alignment.
         if candidates and self.rng.random() >= self.prompt_drop_prob:
             ref_rec = self.records[self.rng.choice(candidates)]
             ref_codes = self._load_codes(ref_rec)[: self.max_ref_frames]
+            ref_text_ids = encode_prompt(
+                self.tokenizer,
+                text=ref_rec["text"],
+                lang=ref_rec.get("lang", "vi"),
+                style=ref_rec.get("style", "neutral"),
+            )
+            ref_text_tensor = torch.tensor(ref_text_ids, dtype=torch.long)
         else:
             ref_codes = torch.empty((0, num_cb), dtype=torch.long)
+            ref_text_tensor = torch.empty((0,), dtype=torch.long)
 
         text_ids = encode_prompt(
             self.tokenizer,
@@ -116,8 +140,10 @@ class DistillTokenDataset(Dataset):
 
         return {
             "text_ids": text_tensor,
+            "ref_text_ids": ref_text_tensor,
             "ref_codes": ref_codes,
             "target_codes": target_codes,
+            "target_truncated": torch.tensor(target_truncated, dtype=torch.bool),
         }
 
 
@@ -167,35 +193,47 @@ def collate_distill_batch(batch: list[dict[str, torch.Tensor]], pad_audio_id: in
     bsz = len(batch)
     num_cb = batch[0]["target_codes"].shape[1]
     max_text = max(b["text_ids"].shape[0] for b in batch)
+    max_ref_text = max(1, max(b["ref_text_ids"].shape[0] for b in batch))
     max_ref = max(1, max(b["ref_codes"].shape[0] for b in batch))
     max_tgt = max(b["target_codes"].shape[0] for b in batch)
 
     text_ids = torch.zeros((bsz, max_text), dtype=torch.long)
+    ref_text_ids = torch.zeros((bsz, max_ref_text), dtype=torch.long)
     ref_codes = torch.full((bsz, max_ref, num_cb), pad_audio_id, dtype=torch.long)
     target_codes = torch.full((bsz, max_tgt, num_cb), pad_audio_id, dtype=torch.long)
     text_lens = torch.zeros(bsz, dtype=torch.long)
+    ref_text_lens = torch.zeros(bsz, dtype=torch.long)
     ref_lens = torch.zeros(bsz, dtype=torch.long)
     target_lens = torch.zeros(bsz, dtype=torch.long)
+    target_truncated = torch.zeros(bsz, dtype=torch.bool)
 
     for i, b in enumerate(batch):
         tx_l = b["text_ids"].shape[0]
+        rtx_l = b["ref_text_ids"].shape[0]
         r_l = b["ref_codes"].shape[0]
         tg_l = b["target_codes"].shape[0]
         text_ids[i, :tx_l] = b["text_ids"]
+        if rtx_l > 0:
+            ref_text_ids[i, :rtx_l] = b["ref_text_ids"]
         if r_l > 0:
             ref_codes[i, :r_l, :] = b["ref_codes"]
         target_codes[i, :tg_l, :] = b["target_codes"]
         text_lens[i] = tx_l
+        ref_text_lens[i] = rtx_l
         ref_lens[i] = r_l
         target_lens[i] = tg_l
+        target_truncated[i] = b["target_truncated"]
 
     return {
         "text_ids": text_ids,
+        "ref_text_ids": ref_text_ids,
         "ref_codes": ref_codes,
         "target_codes": target_codes,
         "text_lens": text_lens,
+        "ref_text_lens": ref_text_lens,
         "ref_lens": ref_lens,
         "target_lens": target_lens,
+        "target_truncated": target_truncated,
     }
 
 
@@ -266,6 +304,8 @@ def _evaluate_val_loss(
     total_loss = 0.0
     total_cb0 = 0.0
     total_mtp = 0.0
+    total_cb12 = 0.0
+    total_cb37 = 0.0
     n_batches = 0
     for batch in val_loader:
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
@@ -276,6 +316,9 @@ def _evaluate_val_loss(
                 text_lens=batch["text_lens"].to(device),
                 ref_lens=batch["ref_lens"].to(device),
                 target_lens=batch["target_lens"].to(device),
+                ref_text_ids=batch["ref_text_ids"].to(device),
+                ref_text_lens=batch["ref_text_lens"].to(device),
+                target_truncated=batch["target_truncated"].to(device),
                 cb0_weight=cb0_weight,
                 mtp_weight=mtp_weight,
                 label_smoothing=label_smoothing,
@@ -283,12 +326,19 @@ def _evaluate_val_loss(
         total_loss += float(losses["loss"].item())
         total_cb0 += float(losses["loss_cb0"].item())
         total_mtp += float(losses["loss_mtp"].item())
+        total_cb12 += float(losses["loss_cb12"].item())
+        total_cb37 += float(losses["loss_cb37"].item())
         n_batches += 1
     model.train()
     denom = float(max(1, n_batches))
+    v_cb0 = total_cb0 / denom
+    v_cb12 = total_cb12 / denom
     return {
         "val_loss": total_loss / denom,
-        "val_cb0": total_cb0 / denom,
+        "val_select_loss": v_cb0 + 0.5 * v_cb12,
+        "val_cb0": v_cb0,
+        "val_cb12": v_cb12,
+        "val_cb37": total_cb37 / denom,
         "val_mtp": total_mtp / denom,
     }
 
@@ -396,6 +446,7 @@ def train_sft(
     micro_step = 0
     accum_loss = 0.0
     accum_cb0 = 0.0
+    accum_cb12 = 0.0
     accum_mtp = 0.0
     start_wall = time.monotonic()
 
@@ -424,11 +475,14 @@ def train_sft(
                     return saved
 
             text_ids = batch["text_ids"].to(device)
+            ref_text_ids = batch["ref_text_ids"].to(device)
             ref_codes = batch["ref_codes"].to(device)
             target_codes = batch["target_codes"].to(device)
             text_lens = batch["text_lens"].to(device)
+            ref_text_lens = batch["ref_text_lens"].to(device)
             ref_lens = batch["ref_lens"].to(device)
             target_lens = batch["target_lens"].to(device)
+            target_truncated = batch["target_truncated"].to(device)
 
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 losses = model.compute_loss(
@@ -438,6 +492,9 @@ def train_sft(
                     text_lens=text_lens,
                     ref_lens=ref_lens,
                     target_lens=target_lens,
+                    ref_text_ids=ref_text_ids,
+                    ref_text_lens=ref_text_lens,
+                    target_truncated=target_truncated,
                     cb0_weight=train_cfg.cb0_loss_weight,
                     mtp_weight=train_cfg.mtp_loss_weight,
                     label_smoothing=train_cfg.label_smoothing,
@@ -447,6 +504,7 @@ def train_sft(
             scaler.scale(scaled_loss).backward()
             accum_loss += float(losses["loss"].item())
             accum_cb0 += float(losses["loss_cb0"].item())
+            accum_cb12 += float(losses["loss_cb12"].item())
             accum_mtp += float(losses["loss_mtp"].item())
             micro_step += 1
 
@@ -474,12 +532,14 @@ def train_sft(
                         f"[SFT] step={step}/{train_cfg.max_steps} "
                         f"loss={accum_loss / denom:.4f} "
                         f"cb0={accum_cb0 / denom:.4f} "
+                        f"cb12={accum_cb12 / denom:.4f} "
                         f"mtp={accum_mtp / denom:.4f} "
                         f"lr={lr_now:.2e}",
                         flush=True,
                     )
                 accum_loss = 0.0
                 accum_cb0 = 0.0
+                accum_cb12 = 0.0
                 accum_mtp = 0.0
 
                 if step % train_cfg.save_every_steps == 0:
@@ -506,7 +566,9 @@ def train_sft(
                         mtp_weight=train_cfg.mtp_loss_weight,
                         label_smoothing=train_cfg.label_smoothing,
                     )
-                    vloss = val_metrics["val_loss"]
+                    # Select best checkpoint & early-stop on val_cb0 + 0.5*val_cb12 (pronunciation + timbre)
+                    # so high-entropy cb3..cb7 noise never terminates training prematurely.
+                    vloss = val_metrics["val_select_loss"]
                     if vloss < best_val_loss:
                         best_val_loss = vloss
                         no_improve_evals = 0
@@ -524,16 +586,18 @@ def train_sft(
                             filename="checkpoint_best.pt",
                         )
                         print(
-                            f"[VAL] step={step} val_loss={vloss:.4f} (NEW BEST -> {best_path.name}) "
-                            f"cb0={val_metrics['val_cb0']:.4f} mtp={val_metrics['val_mtp']:.4f}",
+                            f"[VAL] step={step} sel={vloss:.4f} (NEW BEST -> {best_path.name}) "
+                            f"cb0={val_metrics['val_cb0']:.4f} cb12={val_metrics['val_cb12']:.4f} "
+                            f"cb37={val_metrics['val_cb37']:.4f} total={val_metrics['val_loss']:.4f}",
                             flush=True,
                         )
                     else:
                         no_improve_evals += 1
                         print(
-                            f"[VAL] step={step} val_loss={vloss:.4f} (best={best_val_loss:.4f}, "
+                            f"[VAL] step={step} sel={vloss:.4f} (best={best_val_loss:.4f}, "
                             f"no_improve={no_improve_evals}/{early_stop_patience or '-'}) "
-                            f"cb0={val_metrics['val_cb0']:.4f} mtp={val_metrics['val_mtp']:.4f}",
+                            f"cb0={val_metrics['val_cb0']:.4f} cb12={val_metrics['val_cb12']:.4f} "
+                            f"cb37={val_metrics['val_cb37']:.4f} total={val_metrics['val_loss']:.4f}",
                             flush=True,
                         )
                         if early_stop_patience > 0 and no_improve_evals >= early_stop_patience:
@@ -583,15 +647,15 @@ def main() -> None:
 
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=16)
-    parser.add_argument("--max-steps", type=int, default=20000)
+    parser.add_argument("--max-steps", type=int, default=12000)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--eval-every", type=int, default=250)
     parser.add_argument("--early-stop-patience", type=int, default=0, help="Stop after N non-improving val evals (0=off).")
     parser.add_argument("--log-every", type=int, default=10)
-    parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--warmup-steps", type=int, default=500)
+    parser.add_argument("--lr", type=float, default=4e-4)
+    parser.add_argument("--warmup-steps", type=int, default=400)
     parser.add_argument("--dropout", type=float, default=None, help="Override ModelConfig dropout.")
-    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--label-smoothing", type=float, default=0.02)
     parser.add_argument("--prompt-drop-prob", type=float, default=0.15)
     parser.add_argument("--max-minutes", type=float, default=None)
     parser.add_argument("--no-grad-ckpt", action="store_true")

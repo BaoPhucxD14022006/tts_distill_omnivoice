@@ -209,6 +209,7 @@ class LocalMTPHead(nn.Module):
         self.cb_embeds = nn.ModuleList(
             [nn.Embedding(cfg.audio_vocab_size, cfg.mtp_d_model) for _ in range(cfg.num_codebooks - 1)]
         )
+        self.slot_embed = nn.Parameter(torch.randn(1, cfg.num_codebooks, cfg.mtp_d_model) * 0.02)
         self.layers = nn.ModuleList(
             [
                 TransformerBlock(
@@ -240,8 +241,8 @@ class LocalMTPHead(nn.Module):
         seq_tokens = [self.proj_in(h_t)]
         for k in range(self.cfg.num_codebooks - 1):
             seq_tokens.append(self.cb_embeds[k](prev_codes[:, k]))
-        # [N, K, mtp_d_model]
-        x = self.in_drop(torch.stack(seq_tokens, dim=1))
+        # [N, K, mtp_d_model] with explicit learnable codebook slot embeddings
+        x = self.in_drop(torch.stack(seq_tokens, dim=1) + self.slot_embed)
         for layer in self.layers:
             x, _ = layer(x)
         x = self.norm(x)
@@ -256,12 +257,12 @@ class LocalMTPHead(nn.Module):
         self,
         h_t: torch.Tensor,
         cb0_token: torch.Tensor,
-        temperature: float = 0.8,
-        top_k: int = 50,
+        temperature: float = 0.30,
+        top_k: int = 16,
     ) -> list[int]:
         """Sequentially sample codebooks 1..K-1 for a single frame using KV-cache."""
-        # Start sequence with [proj(h_t), emb_0(cb0)]
-        h_tok = self.proj_in(h_t).unsqueeze(1)  # [1, 1, mtp_d_model]
+        # Start sequence with [proj(h_t) + slot[0], emb_0(cb0) + slot[1], ...]
+        h_tok = self.proj_in(h_t).unsqueeze(1) + self.slot_embed[:, 0:1, :]  # [1, 1, mtp_d_model]
         past_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(self.layers)
 
         x = h_tok
@@ -272,7 +273,7 @@ class LocalMTPHead(nn.Module):
         sampled: list[int] = [int(prev_tok.item())]
 
         for k in range(self.cfg.num_codebooks - 1):
-            step_x = self.cb_embeds[k](prev_tok).unsqueeze(1)
+            step_x = self.cb_embeds[k](prev_tok).unsqueeze(1) + self.slot_embed[:, k + 1 : k + 2, :]
             for idx, layer in enumerate(self.layers):
                 step_x, past_kvs[idx] = layer(step_x, past_kv=past_kvs[idx])
             logits = self.out_heads[k](self.norm(step_x[:, 0, :]))
@@ -388,16 +389,23 @@ class OmniMTPModel(nn.Module):
         text_lens: torch.Tensor,
         ref_lens: torch.Tensor,
         target_lens: torch.Tensor,
+        ref_text_ids: torch.Tensor | None = None,
+        ref_text_lens: torch.Tensor | None = None,
+        target_truncated: torch.Tensor | None = None,
         cb0_weight: float = 1.0,
         mtp_weight: float = 0.7,
         label_smoothing: float = 0.0,
     ) -> dict[str, torch.Tensor]:
         """
-        Compute teacher-forced Cross-Entropy on [ref_audio | text | BOS_frame | target_audio | EOS].
-        Padding is handled cleanly via packed per-sample sequences or additive causal/pad mask.
+        Compute teacher-forced Cross-Entropy on 1-shot in-context layout:
+        [ref_text | REF_AUDIO_BOS | ref_audio | target_text | BOS_frame | target_audio | EOS].
+        Uses decayed per-codebook weights (emphasizing cb0..cb2) and skips EOS on truncated targets.
         """
         device = text_ids.device
         bsz = text_ids.shape[0]
+        ref_bos_frame = torch.full(
+            (1, self.cfg.num_codebooks), self.cfg.audio_ref_bos_id, dtype=torch.long, device=device
+        )
         bos_frame = torch.full(
             (1, self.cfg.num_codebooks), self.cfg.audio_bos_id, dtype=torch.long, device=device
         )
@@ -408,30 +416,40 @@ class OmniMTPModel(nn.Module):
         # Build packed sequences per sample and pad to batch max length
         seq_embeds: list[torch.Tensor] = []
         seq_lens: list[int] = []
-        target_positions: list[tuple[int, int, int]] = []  # (batch_idx, start_pred_pos, tgt_len)
+        target_positions: list[tuple[int, int, int, bool]] = []  # (batch_idx, pred_start, tg_len, include_eos)
 
         for i in range(bsz):
             r_len = int(ref_lens[i].item())
+            rt_len = int(ref_text_lens[i].item()) if (ref_text_ids is not None and ref_text_lens is not None) else 0
             tx_len = int(text_lens[i].item())
             tg_len = int(target_lens[i].item())
+            include_eos = not (bool(target_truncated[i].item()) if target_truncated is not None else False)
 
             parts: list[torch.Tensor] = []
+            prefix_len = 0
             if r_len > 0:
+                if rt_len > 0 and ref_text_ids is not None:
+                    parts.append(self.text_embed(ref_text_ids[i, :rt_len]))
+                    prefix_len += rt_len
+                parts.append(self.embed_audio_frames(ref_bos_frame.unsqueeze(0))[0])
                 parts.append(self.embed_audio_frames(ref_audio_codes[i : i + 1, :r_len, :])[0])
+                prefix_len += 1 + r_len
+
             parts.append(self.text_embed(text_ids[i, :tx_len]))
             parts.append(self.embed_audio_frames(bos_frame.unsqueeze(0))[0])
 
-            pred_start = r_len + tx_len  # position of BOS_frame predicting target frame 0
+            pred_start = prefix_len + tx_len  # position of BOS_frame predicting target frame 0
             parts.append(self.embed_audio_frames(target_audio_codes[i : i + 1, :tg_len, :])[0])
 
             full_emb = torch.cat(parts, dim=0)
             if full_emb.shape[0] > self.cfg.max_seq_len:
                 full_emb = full_emb[: self.cfg.max_seq_len]
                 tg_len = max(1, full_emb.shape[0] - pred_start - 1)
+                include_eos = False  # Never teach fake mid-sentence EOS on truncated target
 
             seq_embeds.append(full_emb)
             seq_lens.append(full_emb.shape[0])
-            target_positions.append((i, pred_start, tg_len))
+            target_positions.append((i, pred_start, tg_len, include_eos))
 
         max_len = max(seq_lens)
         padded_embeds = torch.zeros((bsz, max_len, self.cfg.d_model), device=device, dtype=seq_embeds[0].dtype)
@@ -447,20 +465,20 @@ class OmniMTPModel(nn.Module):
 
         hidden, _ = self._run_backbone(padded_embeds, attn_mask=attn_mask)
 
-        # Gather hidden states predicting [target frames 0..tg_len-1, EOS]
+        # Gather hidden states predicting [target frames 0..tg_len-1 (+ optional EOS)]
         cb0_hidden_list: list[torch.Tensor] = []
         cb0_labels_list: list[torch.Tensor] = []
         mtp_hidden_list: list[torch.Tensor] = []
         mtp_codes_list: list[torch.Tensor] = []
 
-        for i, pred_start, tg_len in target_positions:
-            # Positions pred_start .. pred_start + tg_len predict target[0..tg_len-1] + EOS
-            n_pred = min(tg_len + 1, max_len - pred_start)
+        for i, pred_start, tg_len, include_eos in target_positions:
+            n_targets = tg_len + (1 if include_eos else 0)
+            n_pred = min(n_targets, max_len - pred_start)
             if n_pred <= 0:
                 continue
             h_slice = hidden[i, pred_start : pred_start + n_pred, :]
             tgt_slice = target_audio_codes[i, :tg_len, :]
-            full_tgt = torch.cat((tgt_slice, eos_frame), dim=0)[:n_pred]
+            full_tgt = torch.cat((tgt_slice, eos_frame), dim=0)[:n_pred] if include_eos else tgt_slice[:n_pred]
 
             cb0_hidden_list.append(h_slice)
             cb0_labels_list.append(full_tgt[:, 0])
@@ -479,29 +497,65 @@ class OmniMTPModel(nn.Module):
         if mtp_hidden_list:
             all_h_mtp = torch.cat(mtp_hidden_list, dim=0)
             all_codes_mtp = torch.cat(mtp_codes_list, dim=0)
-            mtp_logits = self.mtp_head.forward_parallel(all_h_mtp, all_codes_mtp[:, :-1])
-            mtp_targets = all_codes_mtp[:, 1:]  # codebooks 1..K-1
-            loss_mtp = F.cross_entropy(
-                mtp_logits.reshape(-1, self.cfg.codebook_size),
-                mtp_targets.reshape(-1),
-                label_smoothing=label_smoothing,
+            mtp_logits = self.mtp_head.forward_parallel(all_h_mtp, all_codes_mtp[:, :-1])  # [N, K-1, V]
+            mtp_targets = all_codes_mtp[:, 1:]  # [N, K-1]
+
+            # Per-codebook decayed weighting (e.g. [8, 6, 6, 4, 4, 2, 2] for cb1..cb7)
+            raw_w = list(self.cfg.codebook_weights[1 : self.cfg.num_codebooks])
+            if len(raw_w) != self.cfg.num_codebooks - 1:
+                raw_w = [1.0] * (self.cfg.num_codebooks - 1)
+            w_sum = max(1e-8, float(sum(raw_w)))
+
+            per_cb_losses: list[torch.Tensor] = []
+            loss_mtp = torch.zeros((), device=device, dtype=loss_cb0.dtype)
+            for k_idx in range(self.cfg.num_codebooks - 1):
+                lk = F.cross_entropy(
+                    mtp_logits[:, k_idx, :],
+                    mtp_targets[:, k_idx],
+                    label_smoothing=label_smoothing,
+                )
+                per_cb_losses.append(lk.detach())
+                loss_mtp = loss_mtp + (raw_w[k_idx] / w_sum) * lk
+
+            loss_cb12 = torch.stack(per_cb_losses[: min(2, len(per_cb_losses))]).mean()
+            loss_cb37 = (
+                torch.stack(per_cb_losses[2:]).mean() if len(per_cb_losses) > 2 else loss_cb12
             )
         else:
             loss_mtp = torch.zeros((), device=device, dtype=loss_cb0.dtype)
+            loss_cb12 = torch.zeros((), device=device, dtype=loss_cb0.dtype)
+            loss_cb37 = torch.zeros((), device=device, dtype=loss_cb0.dtype)
 
         total_loss = (cb0_weight * loss_cb0) + (mtp_weight * loss_mtp)
         return {
             "loss": total_loss,
             "loss_cb0": loss_cb0.detach(),
             "loss_mtp": loss_mtp.detach(),
+            "loss_cb12": loss_cb12.detach(),
+            "loss_cb37": loss_cb37.detach(),
         }
 
     @torch.no_grad()
-    def prefill_voice_state(self, ref_audio_codes: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """Prefill KV-cache with reference speaker frames [1, T_ref, K] for Warm TTFA."""
+    def prefill_voice_state(
+        self,
+        ref_audio_codes: torch.Tensor,
+        ref_text_ids: torch.Tensor | None = None,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Prefill KV-cache with [ref_text (optional) | REF_AUDIO_BOS | ref_audio] for Warm TTFA."""
         if ref_audio_codes.dim() == 2:
             ref_audio_codes = ref_audio_codes.unsqueeze(0)
-        ref_emb = self.embed_audio_frames(ref_audio_codes)
+        device = ref_audio_codes.device
+        ref_bos = torch.full(
+            (1, 1, self.cfg.num_codebooks), self.cfg.audio_ref_bos_id, dtype=torch.long, device=device
+        )
+        parts: list[torch.Tensor] = []
+        if ref_text_ids is not None and ref_text_ids.numel() > 0:
+            if ref_text_ids.dim() == 1:
+                ref_text_ids = ref_text_ids.unsqueeze(0)
+            parts.append(self.text_embed(ref_text_ids.to(device)))
+        parts.append(self.embed_audio_frames(ref_bos))
+        parts.append(self.embed_audio_frames(ref_audio_codes))
+        ref_emb = torch.cat(parts, dim=1)
         _, kvs = self._run_backbone(ref_emb, past_kvs=None)
         return kvs
 
@@ -510,12 +564,17 @@ class OmniMTPModel(nn.Module):
         self,
         text_ids: torch.Tensor,
         ref_audio_codes: torch.Tensor | None = None,
+        ref_text_ids: torch.Tensor | None = None,
         voice_state: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
         max_frames: int = 250,
-        temperature: float = 0.8,
-        top_k: int = 50,
+        temperature: float = 0.65,
+        top_k: int = 40,
+        mtp_temperature: float = 0.30,
+        mtp_top_k: int = 16,
+        repetition_penalty: float = 1.15,
+        repetition_window: int = 16,
     ) -> Iterator[list[int]]:
-        """Stream RVQ frames [K] incrementally at 12.5 Hz using KV-cache."""
+        """Stream RVQ frames [K] incrementally at 12.5 Hz using KV-cache and dual-temperature sampling."""
         self.eval()
         if text_ids.dim() == 1:
             text_ids = text_ids.unsqueeze(0)
@@ -523,9 +582,9 @@ class OmniMTPModel(nn.Module):
 
         past_kvs = voice_state
         if past_kvs is None and ref_audio_codes is not None and ref_audio_codes.numel() > 0:
-            past_kvs = self.prefill_voice_state(ref_audio_codes)
+            past_kvs = self.prefill_voice_state(ref_audio_codes, ref_text_ids=ref_text_ids)
 
-        # Prefill text + BOS audio frame
+        # Prefill target text + BOS audio frame
         bos_frame = torch.full(
             (1, 1, self.cfg.num_codebooks), self.cfg.audio_bos_id, dtype=torch.long, device=device
         )
@@ -536,21 +595,33 @@ class OmniMTPModel(nn.Module):
         hidden, past_kvs = self._run_backbone(prefix_emb, past_kvs=past_kvs)
         h_last = hidden[:, -1, :]
 
+        recent_cb0: list[int] = []
         for _ in range(max_frames):
-            cb0_logits = self.cb0_head(h_last)[0]
-            # Restrict sampling away from PAD/BOS; allow real codes 0..codebook_size-1 and EOS
+            cb0_logits = self.cb0_head(h_last)[0].clone()
+            # Restrict sampling away from PAD/BOS/REF_BOS; allow real codes 0..codebook_size-1 and EOS
             cb0_logits[self.cfg.audio_pad_id] = float("-inf")
             cb0_logits[self.cfg.audio_bos_id] = float("-inf")
-            cb0_tok = _sample_from_logits(cb0_logits, temperature=temperature, top_k=top_k)
+            if self.cfg.audio_ref_bos_id < cb0_logits.shape[-1]:
+                cb0_logits[self.cfg.audio_ref_bos_id] = float("-inf")
 
-            if int(cb0_tok.item()) == self.cfg.audio_eos_id:
+            if repetition_penalty > 1.0 and recent_cb0:
+                for tok_id in set(recent_cb0[-repetition_window:]):
+                    if cb0_logits[tok_id] > 0:
+                        cb0_logits[tok_id] = cb0_logits[tok_id] / repetition_penalty
+                    else:
+                        cb0_logits[tok_id] = cb0_logits[tok_id] * repetition_penalty
+
+            cb0_tok = _sample_from_logits(cb0_logits, temperature=temperature, top_k=top_k)
+            cb0_id = int(cb0_tok.item())
+            if cb0_id == self.cfg.audio_eos_id:
                 break
+            recent_cb0.append(cb0_id)
 
             frame_tokens = self.mtp_head.sample_frame(
                 h_t=h_last,
                 cb0_token=cb0_tok,
-                temperature=temperature,
-                top_k=top_k,
+                temperature=mtp_temperature,
+                top_k=mtp_top_k,
             )
             yield frame_tokens
 
