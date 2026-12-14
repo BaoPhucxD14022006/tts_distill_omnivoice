@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import random
 import re
@@ -250,18 +251,38 @@ def build_synthetic_prompts(
 
     for s_idx in range(num_speakers):
         lang_hint = "en" if (s_idx % 4 == 3) else "vi"
-        speaker_profiles.append(_make_speaker_profile(s_idx, rng, lang=lang_hint))
+        profile = _make_speaker_profile(s_idx, rng, lang=lang_hint)
+        profile["lang_hint"] = lang_hint
+        speaker_profiles.append(profile)
+
+    # Partition prompts by language so English-accent speakers ONLY read English,
+    # and Vietnamese speakers read VI / VI-EN (with a clean VI/VI-EN anchor).
+    en_texts = [t for t in custom_texts if t.get("lang") == "en"]
+    vi_texts = [t for t in custom_texts if t.get("lang") != "en"]
+    en_templates = [t for t in PROMPT_TEMPLATES if t["lang"] == "en"]
+    vi_templates = [t for t in PROMPT_TEMPLATES if t["lang"] != "en"]
+    en_cursor = 0
+    vi_cursor = 0
 
     for idx in range(num_samples):
         spk_profile = speaker_profiles[idx // utts_per_spk]
         utt_rank = idx % utts_per_spk
+        spk_is_en = spk_profile["lang_hint"] == "en"
+
         if custom_texts:
-            src = custom_texts[idx % len(custom_texts)]
+            pool = (en_texts or custom_texts) if spk_is_en else (vi_texts or custom_texts)
+            if spk_is_en:
+                src = pool[en_cursor % len(pool)]
+                en_cursor += 1
+            else:
+                src = pool[vi_cursor % len(pool)]
+                vi_cursor += 1
             text = src["text"]
             lang = src["lang"]
             style = src["style"]
         else:
-            tpl = PROMPT_TEMPLATES[(idx * 7 + utt_rank) % len(PROMPT_TEMPLATES)]
+            tpl_pool = en_templates if spk_is_en else vi_templates
+            tpl = tpl_pool[(idx * 7 + utt_rank) % len(tpl_pool)]
             text = tpl["text"].format(
                 brand=rng.choice(BRANDS),
                 price=rng.choice(PRICES),
@@ -443,21 +464,29 @@ def run_factory(
                 import numpy as np
                 import soundfile as sf
 
+                gen_kwargs: dict[str, Any] = {
+                    "text": item["text"],
+                    "num_step": num_step,
+                    "speed": item["speed"],
+                }
+                gen_sig = inspect.signature(omnivoice_model.generate).parameters
+                if "language" in gen_sig:
+                    if item["lang"] == "vi":
+                        gen_kwargs["language"] = "vi"
+                    elif item["lang"] == "en":
+                        gen_kwargs["language"] = "en"
+
                 if use_clone:
                     assert anchor_info is not None
                     audio_raw = omnivoice_model.generate(
-                        text=item["text"],
                         ref_audio=anchor_info["wav_path"],
                         ref_text=anchor_info["text"],
-                        num_step=num_step,
-                        speed=item["speed"],
+                        **gen_kwargs,
                     )
                 else:
                     audio_raw = omnivoice_model.generate(
-                        text=item["text"],
                         instruct=item["voice_design"],
-                        num_step=num_step,
-                        speed=item["speed"],
+                        **gen_kwargs,
                     )
 
                 wav_np = _to_numpy_audio(audio_raw)
