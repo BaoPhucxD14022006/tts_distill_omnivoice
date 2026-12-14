@@ -152,7 +152,7 @@ class DistillTokenDataset(Dataset):
                 text=ref_rec["text"],
                 lang=ref_rec.get("lang", "vi"),
                 style=ref_rec.get("style", "neutral"),
-            )
+            )[:256]
             ref_text_tensor = torch.tensor(ref_text_ids, dtype=torch.long)
         else:
             ref_codes = torch.empty((0, num_cb), dtype=torch.long)
@@ -163,7 +163,7 @@ class DistillTokenDataset(Dataset):
             text=rec["text"],
             lang=rec.get("lang", "vi"),
             style=rec.get("style", "neutral"),
-        )
+        )[:512]
         text_tensor = torch.tensor(text_ids, dtype=torch.long)
 
         return {
