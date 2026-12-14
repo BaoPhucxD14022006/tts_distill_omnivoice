@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
+import os
 import random
 import time
 from pathlib import Path
@@ -36,14 +38,25 @@ def _load_records(paths: list[Path]) -> list[dict[str, Any]]:
 
 def _resolve_codes_path(rec: dict[str, Any]) -> Path:
     raw = Path(rec["codes_path"])
-    if raw.exists():
-        return raw
+    if raw.is_absolute():
+        if raw.exists():
+            return raw
+        raise FileNotFoundError(f"Could not locate absolute codes shard '{raw}'.")
     manifest_dir = rec.get("_manifest_dir")
     if manifest_dir:
         candidate = Path(manifest_dir) / raw
         if candidate.exists():
             return candidate
+    if raw.exists():
+        return raw
     raise FileNotFoundError(f"Could not locate codes shard '{raw}' (manifest_dir={manifest_dir}).")
+
+
+def _seed_dataloader_worker(worker_id: int) -> None:
+    worker_info = torch.utils.data.get_worker_info()
+    if worker_info is not None and hasattr(worker_info.dataset, "rng"):
+        base_seed = int(getattr(worker_info.dataset, "seed", 42))
+        worker_info.dataset.rng = random.Random(base_seed + worker_id * 10007 + 1)
 
 
 class DistillTokenDataset(Dataset):
@@ -65,8 +78,10 @@ class DistillTokenDataset(Dataset):
         self.tokenizer = tokenizer
         self.max_ref_frames = max_ref_frames
         self.max_target_frames = max_target_frames
-        self.prompt_drop_prob = 0.0 if is_val else float(prompt_drop_prob)
-        self.rng = random.Random(seed)
+        self.is_val = bool(is_val)
+        self.seed = int(seed)
+        self.prompt_drop_prob = 0.0 if self.is_val else float(prompt_drop_prob)
+        self.rng = random.Random(self.seed)
 
         # Filter clips exceeding max_target_frames to avoid teaching fake mid-sentence EOS
         filtered = [
@@ -87,6 +102,17 @@ class DistillTokenDataset(Dataset):
         for idx, rec in enumerate(self.records):
             spk = str(rec.get("speaker_id", "default"))
             self.by_speaker.setdefault(spk, []).append(idx)
+
+        # Log speaker & reference-pairing coverage so channel-based / singleton datasets are visible upfront
+        multi_spk = sum(1 for idxs in self.by_speaker.values() if len(idxs) >= 2)
+        pairable_clips = sum(len(idxs) for idxs in self.by_speaker.values() if len(idxs) >= 2)
+        split_tag = "VAL" if self.is_val else "TRAIN"
+        pct_pairable = (100.0 * pairable_clips / len(self.records)) if self.records else 0.0
+        print(
+            f"[Dataset/{split_tag}] clips={len(self.records)} | speakers={len(self.by_speaker)} "
+            f"(>=2 utts: {multi_spk}) | pairable_for_VC={pairable_clips} ({pct_pairable:.1f}%)",
+            flush=True,
+        )
 
     def __len__(self) -> int:
         return len(self.records)
@@ -116,8 +142,10 @@ class DistillTokenDataset(Dataset):
         ]
 
         # Only pair a distinct utterance from the same speaker; include BOTH ref_text & ref_audio for 1-shot VC alignment.
-        if candidates and self.rng.random() >= self.prompt_drop_prob:
-            ref_rec = self.records[self.rng.choice(candidates)]
+        # Validation uses a deterministic per-index RNG so val_select_loss is identical across repeated evals.
+        item_rng = random.Random(self.seed + idx) if self.is_val else self.rng
+        if candidates and (self.is_val or item_rng.random() >= self.prompt_drop_prob):
+            ref_rec = self.records[item_rng.choice(candidates)]
             ref_codes = self._load_codes(ref_rec)[: self.max_ref_frames]
             ref_text_ids = encode_prompt(
                 self.tokenizer,
@@ -416,12 +444,22 @@ def train_sft(
         is_val=False,
         seed=train_cfg.seed,
     )
+    collate_fn = functools.partial(collate_distill_batch, pad_audio_id=model_cfg.audio_pad_id)
+    effective_workers = max(0, int(train_cfg.num_workers))
+    if os.name == "nt" and device.type == "cpu":
+        effective_workers = 0
+    pin_mem = device.type == "cuda"
+
     loader = DataLoader(
         dataset,
         batch_size=train_cfg.batch_size,
         shuffle=True,
         drop_last=False,
-        collate_fn=lambda b: collate_distill_batch(b, pad_audio_id=model_cfg.audio_pad_id),
+        num_workers=effective_workers,
+        pin_memory=pin_mem,
+        persistent_workers=(effective_workers > 0),
+        worker_init_fn=_seed_dataloader_worker if effective_workers > 0 else None,
+        collate_fn=collate_fn,
     )
 
     val_loader: DataLoader | None = None
@@ -438,7 +476,10 @@ def train_sft(
             batch_size=train_cfg.batch_size,
             shuffle=False,
             drop_last=False,
-            collate_fn=lambda b: collate_distill_batch(b, pad_audio_id=model_cfg.audio_pad_id),
+            num_workers=effective_workers,
+            pin_memory=pin_mem,
+            persistent_workers=(effective_workers > 0),
+            collate_fn=collate_fn,
         )
 
     model.train()
@@ -657,6 +698,7 @@ def main() -> None:
     parser.add_argument("--dropout", type=float, default=None, help="Override ModelConfig dropout.")
     parser.add_argument("--label-smoothing", type=float, default=0.02)
     parser.add_argument("--prompt-drop-prob", type=float, default=0.15)
+    parser.add_argument("--num-workers", type=int, default=2, help="DataLoader workers (2-4 recommended on Kaggle T4).")
     parser.add_argument("--max-minutes", type=float, default=None)
     parser.add_argument("--no-grad-ckpt", action="store_true")
     parser.add_argument("--resume", type=str, default="auto")
@@ -680,6 +722,7 @@ def main() -> None:
         max_steps=args.max_steps,
         save_every_steps=args.save_every,
         log_every_steps=args.log_every,
+        num_workers=args.num_workers,
         max_minutes=args.max_minutes,
     )
 

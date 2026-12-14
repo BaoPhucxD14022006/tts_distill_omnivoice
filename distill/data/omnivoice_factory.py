@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from benchmark.metrics.intelligibility import compute_cer
+from distill.data.phonemizer_vi_en import normalize_numbers_vi_en
 
 # Official OmniVoice Voice Design attribute categories (comma-separated instruct string)
 VOICE_DESIGN_GRID: dict[str, list[str]] = {
@@ -276,6 +277,7 @@ def build_synthetic_prompts(
         if spk_profile["voice_style_tag"] == "whisper":
             style = "whisper"
 
+        spoken_text = normalize_numbers_vi_en(text, lang=lang)
         prompts.append(
             {
                 "id": f"syn_{idx:07d}",
@@ -284,7 +286,8 @@ def build_synthetic_prompts(
                 "speaker_id": spk_profile["speaker_id"],
                 "voice_design": spk_profile["instruct"],
                 "speed": spk_profile["speed"],
-                "text": text,
+                "text": spoken_text,
+                "text_raw": text,
             }
         )
     return prompts

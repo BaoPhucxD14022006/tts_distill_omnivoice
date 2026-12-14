@@ -105,6 +105,7 @@ class TrainConfig:
     save_every_steps: int = 500
     keep_last_k: int = 3
     log_every_steps: int = 10
+    num_workers: int = 2
     max_minutes: float | None = None
     seed: int = 42
 

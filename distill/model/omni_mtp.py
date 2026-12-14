@@ -127,12 +127,8 @@ class GroupedQueryAttention(nn.Module):
         total_len = k_exp.shape[2]
         drop_p = self.dropout if self.training else 0.0
         if attn_mask is not None:
-            # Explicit additive or boolean mask [B, 1, seq_len, total_len]
-            scores = torch.matmul(q, k_exp.transpose(-2, -1)) / math.sqrt(self.head_dim)
-            scores = scores + attn_mask
-            probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
-            probs = self.attn_drop(probs)
-            out = torch.matmul(probs, v_exp)
+            mask_arg = attn_mask.to(dtype=q.dtype) if attn_mask.is_floating_point() else attn_mask
+            out = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=mask_arg, dropout_p=drop_p)
         elif seq_len > 1 and offset > 0:
             # Crucial for KV-cache prefill when text/prefix chunk follows cached voice_state:
             # query position i (at absolute position offset + i) can attend to keys 0 .. offset + i.
@@ -453,17 +449,12 @@ class OmniMTPModel(nn.Module):
 
         max_len = max(seq_lens)
         padded_embeds = torch.zeros((bsz, max_len, self.cfg.d_model), device=device, dtype=seq_embeds[0].dtype)
-        # Causal + key padding additive mask [B, 1, max_len, max_len]
-        causal = torch.triu(torch.full((max_len, max_len), float("-inf"), device=device), diagonal=1)
-        attn_mask = causal.unsqueeze(0).unsqueeze(0).expand(bsz, 1, max_len, max_len).clone()
-
         for i, emb in enumerate(seq_embeds):
-            s_len = emb.shape[0]
-            padded_embeds[i, :s_len, :] = emb
-            if s_len < max_len:
-                attn_mask[i, :, :, s_len:] = float("-inf")
+            padded_embeds[i, : emb.shape[0], :] = emb
 
-        hidden, _ = self._run_backbone(padded_embeds, attn_mask=attn_mask)
+        # Right-padding with strict causal attention guarantees valid positions t < s_len
+        # only attend to 0..t (< s_len), so attn_mask=None unlocks Flash/Memory-Efficient SDPA.
+        hidden, _ = self._run_backbone(padded_embeds, attn_mask=None)
 
         # Gather hidden states predicting [target frames 0..tg_len-1 (+ optional EOS)]
         cb0_hidden_list: list[torch.Tensor] = []
