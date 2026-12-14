@@ -17,13 +17,32 @@ from distill.data.prepare_open_data import (
     _extract_audio_array_and_sr,
     _passes_audio_quality,
     _pick_field,
-    _resample_linear,
     clean_tts_text,
 )
 
 HIGGS_SAMPLE_RATE = 24000
 HIGGS_NUM_CODEBOOKS = 8
 HIGGS_CODEBOOK_SIZE = 1024
+
+
+def _resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    """Anti-aliased resampling using torchaudio (or scipy polyphase fallback) instead of linear np.interp."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if orig_sr == target_sr or len(arr) < 2:
+        return arr
+    try:
+        import torch
+        import torchaudio
+
+        wav_t = torch.from_numpy(arr).unsqueeze(0)
+        resampled = torchaudio.functional.resample(wav_t, orig_freq=orig_sr, new_freq=target_sr)
+        return resampled.squeeze(0).numpy().astype(np.float32)
+    except ImportError:
+        from math import gcd
+        from scipy.signal import resample_poly
+
+        g = gcd(int(orig_sr), int(target_sr))
+        return resample_poly(arr, int(target_sr) // g, int(orig_sr) // g).astype(np.float32)
 
 
 def _encode_higgs_single(
@@ -94,7 +113,7 @@ def _stream_source_to_higgs(
 
         try:
             arr, sr = _extract_audio_array_and_sr(audio_info, HIGGS_SAMPLE_RATE)
-            arr = _resample_linear(arr, sr, HIGGS_SAMPLE_RATE)
+            arr = _resample_audio(arr, sr, HIGGS_SAMPLE_RATE)
             ok, dur_s = _passes_audio_quality(
                 arr, HIGGS_SAMPLE_RATE, min_dur_s=min_dur_s, max_dur_s=max_dur_s
             )

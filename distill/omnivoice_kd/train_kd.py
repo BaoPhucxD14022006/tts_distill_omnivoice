@@ -4,10 +4,13 @@ import argparse
 import copy
 import json
 import math
+import os
 import random
 import time
 from pathlib import Path
 from typing import Any
+
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import numpy as np
 import torch
@@ -423,11 +426,12 @@ def train_kd(args: argparse.Namespace) -> Path:
     collator = PaddingDataCollator(processor=processor, batch_tokens=4096)
 
     train_ds = HiggsOmniVoiceDataset(train_records, processor=processor, max_frames=args.max_frames)
+    # Keep num_workers=0 to avoid Rust HuggingFace tokenizers fork deadlocks on Linux/Kaggle
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=2 if device.type == "cuda" else 0,
+        num_workers=0,
         pin_memory=(device.type == "cuda"),
         collate_fn=collator,
     )
