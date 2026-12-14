@@ -71,16 +71,24 @@ _VI_NUCLEI = {
 
 _VI_DIACRITIC_CHARS = set("ăâđêôơưáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ")
 _TOKEN_RE = re.compile(r"[A-Za-zÀ-ỹà-ỹĐđ0-9]+|[.,?!:;—–\-\(\)\"']+")
-_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])")
+# Split ShopeeFood/TikTok/GrabFood, but keep iPhone/iPad/eBay/MoMo intact (needs >= 2 lowercase letters before the capital)
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z]{2})(?=[A-Z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])")
 _SPACE_RE = re.compile(r"\s+")
 
 CANONICAL_VI_ONSETS: tuple[str, ...] = tuple(dict.fromkeys(canon for _, canon in _VI_ONSETS))
 VI_TONE_TOKENS: tuple[str, ...] = tuple(f"<T{i}>" for i in range(1, 7))
 VI_PUNCT_TOKENS: tuple[str, ...] = (",", ".", "?", "!", ":", ";")
 
+# Every rhyme the decomposer can possibly emit (valid nucleus x valid coda). Registered up-front so the
+# tokenizer vocabulary is independent of the training corpus (no '<','vr',':' fragmentation on rare rhymes).
+VI_RHYME_TOKENS: tuple[str, ...] = tuple(
+    sorted({f"<vr:{n}{c}>" for n in _VI_NUCLEI for c in _VI_CODAS})
+)
+
 # Pre-build complete canonical Vietnamese phonemic vocabulary tokens
 VI_PHONEME_SPECIAL_TOKENS: list[str] = (
     [f"<vo:{o}>" for o in CANONICAL_VI_ONSETS]
+    + list(VI_RHYME_TOKENS)
     + list(VI_TONE_TOKENS)
     + ["<ew>"]
 )
